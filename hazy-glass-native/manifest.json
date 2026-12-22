@@ -1,0 +1,112 @@
+{
+  "id": "hazy-glass-native",
+  "name": "Hazy Glass (Beat Sync)",
+  "version": "1.5.5",
+  "kind": "theme",
+  "author": "YikNYak",
+  "description": "A glass theme heavily inspired by Astromations' Hazy, with a floating playback bar inspired by Shirowww's Cinema.",
+  "kitApi": "1.0",
+  "minAmpify": "1.7.3",
+  "colors": "colors.ini",
+  "defaultScheme": "Green",
+  "playbar": "centred",
+  "settings": [
+    {
+      "key": "moving-artwork",
+      "label": "Moving album artwork",
+      "type": "toggle",
+      "default": true,
+      "description": "Let the album cover drift, tilt and pulse with the music."
+    },
+    {
+      "key": "beat-pulses",
+      "label": "Beat pulses",
+      "type": "toggle",
+      "default": true,
+      "group": "Artwork motion",
+      "description": "Add a small zoom accent on the beat."
+    },
+    {
+      "key": "instrument-motion",
+      "label": "Instrument and vocal-like motion",
+      "type": "toggle",
+      "default": true,
+      "group": "Artwork motion",
+      "description": "React to bass, attacks and sustained tones in the audio mix."
+    },
+    {
+      "key": "motion-strength",
+      "label": "Motion strength (%)",
+      "type": "number",
+      "min": 0,
+      "max": 150,
+      "default": 100,
+      "group": "Artwork motion"
+    },
+    {
+      "key": "vocal-smoothing",
+      "label": "Vocal and piano smoothing (%)",
+      "type": "number",
+      "min": 0,
+      "max": 100,
+      "default": 85,
+      "group": "Artwork motion",
+      "description": "Higher values soften the motion from sustained vocal-like sounds."
+    },
+    {
+      "key": "extra-artwork-effects",
+      "label": "Extra artwork effects",
+      "type": "toggle",
+      "default": false,
+      "group": "Background effects",
+      "description": "Enable recoil, drift, parallax, edge shimmer, section dynamics, ripple, and strum shear together."
+    },
+    {
+      "key": "sync-source",
+      "label": "Beat source",
+      "type": "choice",
+      "options": [
+        "Automatic",
+        "Live audio",
+        "Catalog when available"
+      ],
+      "default": "Automatic",
+      "group": "Timing",
+      "description": "Automatic uses the catalog beat grid when it agrees with the live tempo."
+    },
+    {
+      "key": "timing-trim",
+      "label": "Timing trim (ms)",
+      "type": "number",
+      "min": -100,
+      "max": 20,
+      "default": 0,
+      "group": "Timing",
+      "description": "Negative values bring motion earlier. You can add up to 20 ms of delay."
+    },
+    {
+      "key": "motion-quality",
+      "label": "Animation frame rate",
+      "type": "choice",
+      "options": [
+        "Smooth",
+        "Balanced"
+      ],
+      "default": "Smooth",
+      "group": "Performance",
+      "description": "Smooth targets 65 updates per second, paced by the display. Balanced targets 30."
+    },
+    {
+      "key": "runtime-logging",
+      "label": "Ampify runtime diagnostics",
+      "type": "toggle",
+      "default": false,
+      "group": "Performance",
+      "description": "Write diagnostics for troubleshooting. Changes apply after Apple Music and its helper restart."
+    }
+  ],
+  "main": "main.js",
+  "permissions": [
+    "player.read"
+  ]
+}

@@ -69,5 +69,3 @@ The current theme and custom renderer were tested on Windows with Ampify 1.8.6. 
 - Ampify adaptation and Beat Sync prototype by [YikNYak](https://github.com/YikNYak), Discord `@okaydrku`.
 - Visual design heavily inspired by [Hazy by Astromations](https://github.com/Astromations/Hazy).
 - The floating playback bar is inspired by [Cinema by Shirowwww](https://github.com/Shirowwww/ampify).
-
-Shirowwww is welcome to adapt, improve, and publish this Ampify theme in the Marketplace with these credits.

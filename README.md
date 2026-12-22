@@ -6,11 +6,35 @@ Hazy Glass is a glass and album-artwork theme for Apple Music on Windows. This r
 
 Download the ZIP from [Releases](https://github.com/YikNYak/hazy-glass-ampify/releases) and install it as a local theme in Ampify, or copy the contents of [the theme folder](hazy-glass-native/) into an Ampify theme folder named `hazy-glass-native`. Select **Hazy Glass (Beat Sync)** in Ampify.
 
-## Playback and settings
+## What Beat Sync requires
 
-The glass layout and artwork fallback use Ampify's theme renderer. This release's full Beat Sync motion uses the [custom renderer prototype for Ampify 1.8.6](https://gist.github.com/YikNYak/f01b1082e8081ef4f8ea1045edb04fc0). The native `on-beat` support discussed in [Ampify issue #39](https://github.com/Shirowwww/ampify/issues/39) is a separate implementation. This ZIP is the existing theme for review. It has not yet been tested with Ampify's upcoming native implementation.
+| Ampify setup | What this ZIP does |
+| --- | --- |
+| Stock Ampify 1.8.6 | Loads the glass layout, floating playback bar, and standard album-art background. |
+| Ampify 1.8.6 with the prototype renderer | Adds beat pulses, audio-reactive artwork movement, and the optional extra effects. |
+| Ampify with native `on-beat` support | The native wallpaper integration still needs to be adapted and tested. This ZIP uses the prototype integration. |
 
-Settings include artwork motion strength, beat pulses, smoothing for sustained sounds, live or catalogue timing, timing trim, smooth or balanced rendering, and an optional group of additional artwork effects.
+The ZIP contains the whole theme. It does not contain a renderer DLL. The stylesheet falls back to regular artwork when Ampify does not recognize `content: beat-artwork`. With the prototype renderer, that property creates the reactive artwork layer. The renderer uses live audio for motion, while the theme script can provide a catalog beat grid when available. The script checks for the prototype API before calling it.
+
+### Reproduce the Windows prototype
+
+1. Install **Ampify 1.8.6** and the theme ZIP. For the renderer build, you'll need Git, PowerShell 7, CMake, and Visual Studio 2022 or its Build Tools with **Desktop development with C++** and a Windows SDK. See the [Ampify build instructions for this revision](https://github.com/Shirowwww/ampify/blob/c2cbb8a5ee6ce67e57049e1cf6b923b8fa405262/docs/development/building.md).
+2. Check out Ampify commit `c2cbb8a5ee6ce67e57049e1cf6b923b8fa405262`. Download the [prototype patch](https://gist.github.com/YikNYak/f01b1082e8081ef4f8ea1045edb04fc0) into the checkout, then check and apply it before building.
+
+   ```powershell
+   git apply --check --ignore-space-change ampify-1.8.6-beat-sync-review.patch
+   git apply --ignore-space-change ampify-1.8.6-beat-sync-review.patch
+   pwsh -File scripts/build-msvc.ps1 -Target ampify_kernel
+   ```
+
+3. Back up the installed `ampify_kernel.dll`. Fully quit Apple Music and make sure its library agent has exited. Replace the **1.8.6** installation's DLL with the one in `build-msvc/release/`, then launch Apple Music with Ampify. Keep the backup so you can restore the stock renderer. Ampify updates can replace this DLL, and the prototype patch is tied to the source revision above.
+4. Select **Hazy Glass (Beat Sync)** and enable **Moving album artwork** and **Beat pulses**. Play an audible track with a clear beat. The cover should pulse during playback and settle when you pause. If it stays still, check the Ampify log for `Decor: Grid::before = beat-artwork`. An “ignored” message for `beat-artwork` indicates the stock renderer is still loaded.
+
+### Settings and native support
+
+The prototype settings include motion strength, beat pulses, smoothing for sustained sounds, live or catalog timing, timing trim, smooth or balanced rendering, and a group of optional effects. The extra effects are off by default.
+
+Ampify's native `animation: … on-beat` is tracked in [Ampify issue #39](https://github.com/Shirowwww/ampify/issues/39). The maintainer's example targets the fullscreen cover. For Hazy Glass, the integration point to confirm is the artwork layer behind the main window. Native support for a basic pulse would remove the custom renderer dependency for that effect. The prototype's extra motion effects are separate.
 
 The current theme and custom renderer were tested on Windows with Ampify 1.8.6. The renderer produced beat pulses during live playback and its native suite reported 1,784 passes and two skips.
 

@@ -6,9 +6,9 @@ Hazy Glass is a glass and album-artwork theme for Apple Music on Windows. This r
 
 These silent previews replay motion measured during live playback with the custom Ampify 1.8.6 renderer. The illustration replaces the album cover and the line shows the measured pulse strength. No account information or song audio is included.
 
-| Japan — Fontaines D.C. (0:10–0:16) | Demolition — Fontaines D.C. (0:14–0:20) |
+| Japan — Fontaines D.C. (0:10–0:16) | Take Me Out — Franz Ferdinand (1:06–1:15) |
 | --- | --- |
-| ![Measured Beat Sync motion during Japan](showcase/japan.gif) | ![Measured Beat Sync motion during Demolition](showcase/demolition.gif) |
+| ![Measured Beat Sync motion during Japan](showcase/japan.gif) | ![Measured Beat Sync motion during the main groove of Take Me Out](showcase/take-me-out.gif) |
 
 ## Download and try it
 
@@ -39,6 +39,22 @@ The ZIP contains the whole theme. It does not contain a renderer DLL. The styles
 4. Select **Hazy Glass (Beat Sync)** and enable **Moving album artwork** and **Beat pulses**. Play an audible track with a clear beat. The cover should pulse during playback and settle when you pause. If it stays still, check the Ampify log for `Decor: Grid::before = beat-artwork`. An “ignored” message for `beat-artwork` indicates the stock renderer is still loaded.
 
 ### Settings and native support
+
+To reproduce the **Take Me Out** showcase setup, use these values in the theme settings after installing the matching 1.8.6 renderer. They're listed explicitly because the packaged defaults are different. Start playback near **1:06** on the original Franz Ferdinand album version to compare the same section.
+
+| Theme setting | Showcase value |
+| --- | --- |
+| Moving album artwork | On |
+| Beat pulses | On |
+| Motion strength | 123% |
+| Vocal and piano smoothing | 100% |
+| Instrument and vocal-like motion | Off |
+| Extra artwork effects | Off |
+| Beat source | Automatic |
+| Timing trim | 0 ms |
+| Animation frame rate | Smooth |
+
+Use the theme's **Green** scheme for the same starting palette. The current track's artwork still determines much of the background color. The GIFs illustrate the recorded motion on sample artwork. The real theme moves the album cover behind the glass panels.
 
 The prototype settings include motion strength, beat pulses, smoothing for sustained sounds, live or catalog timing, timing trim, smooth or balanced rendering, and a group of optional effects. The extra effects are off by default.
 

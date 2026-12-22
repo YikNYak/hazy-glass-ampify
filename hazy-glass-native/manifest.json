@@ -1,12 +1,12 @@
 {
   "id": "hazy-glass-native",
-  "name": "Hazy Glass (Beat Sync)",
-  "version": "1.5.5",
+  "name": "Hazy Glass",
+  "version": "1.6.2",
   "kind": "theme",
   "author": "YikNYak",
   "description": "A glass theme heavily inspired by Astromations' Hazy, with a floating playback bar inspired by Shirowww's Cinema.",
   "kitApi": "1.0",
-  "minAmpify": "1.7.3",
+  "minAmpify": "1.8.7",
   "colors": "colors.ini",
   "defaultScheme": "Green",
   "playbar": "centred",
@@ -16,7 +16,7 @@
       "label": "Moving album artwork",
       "type": "toggle",
       "default": true,
-      "description": "Let the album cover drift, tilt and pulse with the music."
+      "description": "Let the album cover drift, tilt and pulse. Turn off to keep the cover still."
     },
     {
       "key": "beat-pulses",
@@ -51,7 +51,7 @@
       "max": 100,
       "default": 85,
       "group": "Artwork motion",
-      "description": "Higher values soften the motion from sustained vocal-like sounds."
+      "description": "Softens motion from sustained sounds when instrument motion or extra effects are on."
     },
     {
       "key": "extra-artwork-effects",
@@ -98,11 +98,68 @@
     },
     {
       "key": "runtime-logging",
-      "label": "Ampify runtime diagnostics",
+      "label": "Beat Sync settings diagnostics",
       "type": "toggle",
       "default": false,
       "group": "Performance",
-      "description": "Write diagnostics for troubleshooting. Changes apply after Apple Music and its helper restart."
+      "description": "Write one diagnostic message when motion settings change."
+    },
+    {
+      "key": "background-blur",
+      "label": "Background blur (px)",
+      "type": "number",
+      "min": 0,
+      "max": 35,
+      "default": 0,
+      "group": "Appearance",
+      "description": "Soften the album cover behind the panels."
+    },
+    {
+      "key": "background-opacity",
+      "label": "Artwork visibility (%)",
+      "type": "number",
+      "min": 0,
+      "max": 100,
+      "default": 73,
+      "group": "Appearance",
+      "description": "Controls album cover visibility behind the panels."
+    },
+    {
+      "key": "panel-corners",
+      "label": "Panel corners (px)",
+      "type": "number",
+      "min": 0,
+      "max": 24,
+      "default": 12,
+      "group": "Appearance"
+    },
+    {
+      "key": "playbar-corners",
+      "label": "Playback bar corners (px)",
+      "type": "number",
+      "min": 0,
+      "max": 35,
+      "default": 34,
+      "group": "Appearance"
+    },
+    {
+      "key": "panel-gap",
+      "label": "Panel spacing (px)",
+      "type": "number",
+      "min": 6,
+      "max": 18,
+      "default": 12,
+      "group": "Appearance"
+    },
+    {
+      "key": "panel-blur",
+      "label": "Panel blur (px)",
+      "type": "number",
+      "min": 0,
+      "max": 24,
+      "default": 0,
+      "group": "Appearance",
+      "description": "Blur the artwork behind the sidebar, page, lyrics, settings, and playback bar."
     }
   ],
   "main": "main.js",

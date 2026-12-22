@@ -137,26 +137,59 @@ function tick() {
 Ampify.ready.then(() => {
     if (typeof Ampify.music?.coverBeatLevel !== "function") return;
     const get = (key, fallback) => Ampify.config?.get(key, fallback) ?? fallback;
-    if (!get("moving-artwork", true)) return;
-    const strength = get("motion-strength", 100) / 100;
-    const smooth = get("vocal-smoothing", 85) / 100;
-    timingTrimMs = Math.min(get("timing-trim", 0), 20);
-    syncSource = Math.max(0, ["Automatic", "Live audio", "Catalog when available"].indexOf(get("sync-source", "Automatic")));
-    const balanced = get("motion-quality", "Smooth") === "Balanced";
-    activeInterval = balanced ? 33 : 25;
-    const coverSettings = [strength, smooth, timingTrimMs, syncSource,
-        get("beat-pulses", true), get("instrument-motion", true), balanced];
-    // The seven-argument form uses the original single-layer motion.
-    if (get("extra-artwork-effects", false)) coverSettings.push(0b1111111);
-    Ampify.music.coverMotionSettings?.(...coverSettings);
     let timer;
+    let previousSettings = "";
+
     function update() {
         timer = setTimeout(update, tick());
     }
-    if (syncSource === 1) Ampify.music.coverBeatLevel(null);
-    else if (strength > 0) timer = setTimeout(update, 0);
+
+    function applySettings() {
+        const moving = get("moving-artwork", true);
+        const strength = get("motion-strength", 100) / 100;
+        const smooth = get("vocal-smoothing", 85) / 100;
+        const trim = Math.min(get("timing-trim", 0), 20);
+        const source = Math.max(0, ["Automatic", "Live audio", "Catalog when available"].indexOf(get("sync-source", "Automatic")));
+        const balanced = get("motion-quality", "Smooth") === "Balanced";
+        const beatPulses = get("beat-pulses", true);
+        const extra = get("extra-artwork-effects", false);
+        const instruments = get("instrument-motion", true);
+        const diagnostics = get("runtime-logging", false);
+        const coverSettings = [moving ? strength : 0, smooth, trim, source, beatPulses, instruments || extra, balanced];
+        if (extra) coverSettings.push(0b1111111);
+        const signature = JSON.stringify([moving, diagnostics, coverSettings]);
+        if (signature === previousSettings) return;
+        previousSettings = signature;
+
+        timingTrimMs = trim;
+        activeInterval = balanced ? 33 : 25;
+        if (syncSource !== source) {
+            ++requestId;
+            catalogId = "";
+            beats = [];
+            bars = [];
+        }
+        syncSource = source;
+        Ampify.music.coverMotionSettings?.(...coverSettings);
+
+        const usesGrid = moving && strength > 0 && source !== 1;
+        if (!usesGrid) {
+            clearTimeout(timer);
+            timer = undefined;
+            idle = false;
+            Ampify.music.coverBeatLevel(null);
+        } else if (timer === undefined) {
+            timer = setTimeout(update, 0);
+        }
+        if (diagnostics) Ampify.log("Beat Sync settings applied " + JSON.stringify(coverSettings));
+    }
+
+    applySettings();
+    // The host keeps an in-memory snapshot of settings. Keep this off the render clock.
+    const settingsTimer = setInterval(applySettings, 500);
     Ampify.onStop(() => {
         ++requestId;
+        clearInterval(settingsTimer);
         clearTimeout(timer);
         Ampify.music.coverBeatLevel(0);
         Ampify.music.coverMotionSettings?.(null);

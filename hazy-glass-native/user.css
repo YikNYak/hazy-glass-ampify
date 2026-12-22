@@ -1,11 +1,11 @@
 /* Hazy's neutral glass over album art, with a playback capsule inspired by Cinema. */
 :root {
-    --gap: 12;
-    --panel-radius: 12px;
+    --gap: var(--setting-panel-gap, 12);
+    --panel-radius: var(--setting-panel-corners, 12);
     --panel-background: var(--art-3, #30343D);
     --band-background: #50101010;
     --window-background: var(--art-3, #262626);
-    --bar-radius: 34px;
+    --bar-radius: var(--setting-playbar-corners, 34);
     --lcd-radius: 10px;
     --bar-height: 70;
     --bar-room: calc(var(--bar-height) + var(--gap) * 2);
@@ -138,22 +138,21 @@ Border#AMPIFY_TopbarVeil {
     background: transparent;
 }
 
-@setting moving-artwork {
-    SplitView#RootSplitView > Grid::before {
-        content: artwork cover;
-        content: beat-artwork;
-        opacity: 0.73;
-    }
+SplitView#RootSplitView > Grid::before {
+    content: artwork cover;
+    content: beat-artwork;
+    opacity: calc(var(--setting-background-opacity, 73) / 100);
+    filter: blur(var(--setting-background-blur, 0));
+}
 
-    SplitView#RootSplitView > Grid > Grid#ContentRoot,
-    SplitView#RootSplitView > Grid > Grid#ContentRoot > Border {
-        background: transparent;
-    }
+SplitView#RootSplitView > Grid > Grid#ContentRoot,
+SplitView#RootSplitView > Grid > Grid#ContentRoot > Border {
+    background: transparent;
+}
 
-    /* Fixed-list pages paint their own backdrop over the shared glass. */
-    Grid#FixedListPageContent > ContentPresenter#PageBackground > Grid {
-        background: transparent;
-    }
+/* Fixed-list pages paint their own backdrop over the shared glass. */
+Grid#FixedListPageContent > ContentPresenter#PageBackground > Grid {
+    background: transparent;
 }
 
 .content {
@@ -300,3 +299,25 @@ StackPanel#AMPIFY_SettingsPage StackPanel > Border:has(> StackPanel) {
 
 
 
+
+@setting panel-blur != 0 {
+    .sidebar-column {
+        backdrop: liquid-glass(#202020, 0.30, var(--setting-panel-blur), 1);
+    }
+
+    .content {
+        backdrop: liquid-glass(var(--art-3, #30343D), 0.21, var(--setting-panel-blur), 1);
+    }
+
+    .lyrics-panel,
+    .playbar {
+        backdrop: liquid-glass(var(--art-3, #161616), 0.60, var(--setting-panel-blur), 1);
+    }
+
+    .settings-card,
+    StackPanel#AMPIFY_SettingsPage StackPanel > Border:has(> StackPanel),
+    .settings-page Expander ToggleButton#ExpanderHeader,
+    .settings-page Expander Border#ExpanderContent {
+        backdrop: liquid-glass(#1A1A1A, 0.60, var(--setting-panel-blur), 1);
+    }
+}

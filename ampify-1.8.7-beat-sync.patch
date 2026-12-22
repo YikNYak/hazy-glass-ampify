@@ -1,0 +1,2114 @@
+diff --git a/docs/themes/properties.md b/docs/themes/properties.md
+index 00fabb9..dba23a5 100644
+--- a/docs/themes/properties.md
++++ b/docs/themes/properties.md
+@@ -159,7 +159,7 @@ Three things to know:
+ 
+ | Filter | What it does |
+ |---|---|
+-| `blur(3px)` | Up to 20px |
++| `blur(3px)` | Up to 35px |
+ | `blur(9px) edges(10% 50%)` | Blurs only towards the top and the bottom |
+ | `saturate()`, `grayscale()`, `sepia()`, `brightness()`, `contrast()`, `invert()`, `hue-rotate(90deg)` | As in CSS |
+ | `tint(color[, amount])` | Multiplies the colors by one |
+diff --git a/src/core/audio/analysis.cpp b/src/core/audio/analysis.cpp
+index 4815b10..1108f75 100644
+--- a/src/core/audio/analysis.cpp
++++ b/src/core/audio/analysis.cpp
+@@ -137,10 +137,12 @@ void SpectrumAnalyzer::Analyze(const float* block, double sampleRate, std::vecto
+ }
+ 
+ TempoEstimator::TempoEstimator(double seconds)
+-    : m_capacity(static_cast<size_t>(std::max(4.0, seconds) * kEnvelopeRate)), m_ring(m_capacity, 0.0f) {}
++    : m_capacity(static_cast<size_t>(std::max(4.0, seconds) * kEnvelopeRate)), m_ring(m_capacity, 0.0f),
++      m_attacks(m_capacity, 0.0f) {}
+ 
+-void TempoEstimator::Push(float onset) {
++void TempoEstimator::Push(float onset, float attack) {
+     m_ring[m_next] = onset;
++    m_attacks[m_next] = attack < 0 ? onset : attack;
+     m_next = (m_next + 1) % m_capacity;
+     m_count = std::min(m_count + 1, m_capacity);
+     m_pushed++;
+@@ -148,6 +150,7 @@ void TempoEstimator::Push(float onset) {
+ 
+ void TempoEstimator::Reset() {
+     std::fill(m_ring.begin(), m_ring.end(), 0.0f);
++    std::fill(m_attacks.begin(), m_attacks.end(), 0.0f);
+     m_next = 0;
+     m_count = 0;
+     m_pushed = 0;
+@@ -157,7 +160,7 @@ void TempoEstimator::Reset() {
+ double TempoEstimator::Seconds() const { return static_cast<double>(m_count) / kEnvelopeRate; }
+ 
+ TempoEstimate TempoEstimator::Current() const {
+-    constexpr auto kAgain = static_cast<std::uint64_t>(kEnvelopeRate / 2);
++    constexpr auto kAgain = static_cast<std::uint64_t>(kEnvelopeRate / 4);
+     const bool enoughNow = m_tooShort && Seconds() >= 3.0;  // the last try had too little envelope
+     if (!m_estimated || enoughNow || m_pushed - m_estimatedAt >= kAgain) {
+         m_estimate = Estimate();
+@@ -165,7 +168,13 @@ TempoEstimate TempoEstimator::Current() const {
+         m_estimated = true;
+         m_tooShort = Seconds() < 3.0;
+     }
+-    return m_estimate;
++    TempoEstimate result = m_estimate;
++    if (result.bpm > 0 && result.phaseConfidence > 0) {
++        const double period = 60.0 / result.bpm;
++        const double sinceEstimate = static_cast<double>(m_pushed - m_estimatedAt) / kEnvelopeRate;
++        result.secondsUntilBeat = std::fmod(result.secondsUntilBeat - sinceEstimate + 2 * period, period);
++    }
++    return result;
+ }
+ 
+ TempoEstimate TempoEstimator::Estimate() const {
+@@ -187,13 +196,18 @@ TempoEstimate TempoEstimator::Estimate() const {
+     // both, instead of losing to its exact half tempo.
+     constexpr int kRadius = 6;
+     constexpr double kSigma = 2.0;
++    static const auto weightsByDistance = [] {
++        std::array<double, kRadius + 1> weights{};
++        for (int k = 0; k <= kRadius; ++k) weights[k] = std::exp(-0.5 * k * k / (kSigma * kSigma));
++        return weights;
++    }();
+     std::vector<double> smoothed(m_count, 0.0);
+     for (size_t i = 0; i < m_count; i++) {
+         double sum = 0, weights = 0;
+         for (int k = -kRadius; k <= kRadius; k++) {
+             long j = static_cast<long>(i) + k;
+             if (j < 0 || j >= static_cast<long>(m_count)) continue;
+-            double w = std::exp(-0.5 * k * k / (kSigma * kSigma));
++            double w = weightsByDistance[std::abs(k)];
+             sum += w * envelope[static_cast<size_t>(j)];
+             weights += w;
+         }
+@@ -205,10 +219,17 @@ TempoEstimate TempoEstimator::Estimate() const {
+     const size_t maxLag = static_cast<size_t>(std::ceil(60.0 * kEnvelopeRate / kMinBpm));
+     if (maxLag + 2 >= m_count) return estimate;
+ 
++    std::vector<double> recency(m_count, 1.0);
++    const double weightStep = std::exp(-1 / (2.0 * kEnvelopeRate));
++    for (size_t i = m_count - 1; i > 0; --i) recency[i - 1] = recency[i] * weightStep;
+     auto correlation = [&](size_t lag) {
+         double sum = 0;
+-        for (size_t i = 0; i + lag < m_count; i++) sum += envelope[i] * envelope[i + lag];
+-        return sum / static_cast<double>(m_count - lag);  // unbiased: long lags are not penalised
++        double weights = 0;
++        for (size_t i = lag; i < m_count; ++i) {
++            sum += recency[i] * envelope[i] * envelope[i - lag];
++            weights += recency[i];
++        }
++        return sum / weights;
+     };
+     const double energy = correlation(0);
+     if (energy <= 1e-12) return estimate;
+@@ -237,6 +258,59 @@ TempoEstimate TempoEstimator::Estimate() const {
+     double lag = static_cast<double>(best) + std::clamp(offset, -0.5, 0.5);
+     estimate.bpm = 60.0 * kEnvelopeRate / lag;
+     estimate.confidence = std::clamp(centre / energy, 0.0, 1.0);
++    // Match recurring attacks near each candidate phase. Pool nearby onsets to tolerate
++    // musicians playing ahead of or behind the beat, and limit the weight of any one hit.
++    double bestPhase = 0;
++    double bestFit = 0;
++    const auto attack = [&](size_t index) { return m_attacks[(start + index) % m_capacity]; };
++    double phaseEnergy = 0;
++    for (size_t i = 0; i < m_count; ++i) phaseEnergy += static_cast<double>(attack(i)) * attack(i);
++    phaseEnergy /= m_count;
++    if (phaseEnergy < 1e-10) return estimate;
++    const double attackLimit = 3.0 * std::sqrt(phaseEnergy);
++    std::vector<double> phaseFits;
++    phaseFits.reserve(static_cast<size_t>(2 * lag) + 1);
++    const auto pooledAttack = [&](double at) {
++        const size_t index = static_cast<size_t>(at);
++        const double centre = attack(index);
++        const double next = attack(std::min(index + 1, m_count - 1));
++        const double previous = index > 0 ? attack(index - 1) : centre;
++        const double following = attack(std::min(index + 2, m_count - 1));
++        const double fraction = at - index;
++        const double middle = centre + (next - centre) * fraction;
++        const double left = previous + (centre - previous) * fraction;
++        const double right = next + (following - next) * fraction;
++        return 0.60 * std::min(attackLimit, middle) +
++               0.20 * (std::min(attackLimit, left) + std::min(attackLimit, right));
++    };
++    for (double phase = 0; phase < lag; phase += 0.5) {
++        double sum = 0;
++        double weights = 0;
++        for (double age = phase; age < 6.5 * kEnvelopeRate; age += lag) {
++            const double at = static_cast<double>(m_count - 1) - age;
++            if (at < 0) break;
++            const double edge = std::min(1.0, age / 3.0);
++            const double weight = edge * std::exp(-age / (3.4 * kEnvelopeRate));
++            sum += weight * pooledAttack(at);
++            weights += weight;
++        }
++        const double score = weights > 0 ? sum / weights : 0;
++        phaseFits.push_back(score);
++        if (score > bestFit) {
++            bestFit = score;
++            bestPhase = phase;
++        }
++    }
++    estimate.secondsUntilBeat = (lag - bestPhase) / kEnvelopeRate;
++    double competingFit = 0;
++    for (size_t i = 0; i < phaseFits.size(); ++i) {
++        if (std::abs(std::remainder(i * 0.5 - bestPhase, lag)) >= 0.24 * lag) {
++            competingFit = std::max(competingFit, phaseFits[i]);
++        }
++    }
++    const double ambiguity = bestFit > 0 ? competingFit / bestFit : 1.0;
++    const double phaseStrength = std::clamp(bestFit / (1.65 * std::sqrt(phaseEnergy)), 0.0, 1.0);
++    estimate.phaseConfidence = phaseStrength * std::clamp((1 - ambiguity) * 6, 0.0, 1.0);
+     return estimate;
+ }
+ 
+@@ -272,10 +346,17 @@ void AudioAnalyzer::Restart(double sampleRate) {
+     m_framePeak = 0;
+     m_samples = 0;
+     m_tempo.Reset();
++    m_low = m_lowPower = m_hopPower = 0;
++    m_lowBlend = 1 - std::exp(-2 * 3.14159265 * 120 / sampleRate);
++    m_recentLow.fill(0);
++    m_recentWide.fill(0);
++    m_attackSlot = 0;
++    m_onsetOutputAtMs = 0;
+     m_bass.Restart(sampleRate);
+ }
+ 
+-void AudioAnalyzer::Feed(const float* interleaved, size_t frames, int channels, double sampleRate, float scale) {
++void AudioAnalyzer::Feed(const float* interleaved, size_t frames, int channels, double sampleRate, float scale,
++                         std::int64_t outputStartMs) {
+     if (!interleaved || frames == 0 || channels <= 0 || sampleRate <= 0) return;
+     if (sampleRate != m_rate) Restart(sampleRate);
+     const size_t width = static_cast<size_t>(channels);
+@@ -284,7 +365,17 @@ void AudioAnalyzer::Feed(const float* interleaved, size_t frames, int channels,
+         const float* sample = interleaved + frame * width;
+         float sum = 0;
+         for (size_t channel = 0; channel < width; channel++) sum += sample[channel];
++        const auto before = m_frameCount;
+         PushSample(sum * mix);
++        if (m_sinceHop == 0) {
++            m_onsetOutputAtMs = outputStartMs > 0
++                ? outputStartMs + std::lround((frame + 1.0) * 1000.0 / sampleRate) : 0;
++        }
++        if (m_frameCount != before) {
++            m_latest.outputAtMs = outputStartMs > 0
++                ? outputStartMs + std::lround((frame + 1.0 - m_frameLength / 2.0) * 1000.0 / sampleRate)
++                : 0;
++        }
+     }
+ }
+ 
+@@ -294,6 +385,9 @@ void AudioAnalyzer::PushSample(float sample) {
+     m_samples++;
+     m_sumSquares += static_cast<double>(sample) * sample;
+     m_framePeak = std::max(m_framePeak, std::fabs(sample));
++    m_low += (sample - m_low) * m_lowBlend;
++    m_lowPower += m_low * m_low;
++    m_hopPower += static_cast<double>(sample) * sample;
+     m_bass.Push(sample);
+     if (++m_sinceHop >= m_hop) {
+         m_sinceHop = 0;
+@@ -319,7 +413,17 @@ void AudioAnalyzer::Onset() {
+         flux += std::max(0.0f, magnitude - m_previousMagnitudes[bin]);
+         m_previousMagnitudes[bin] = magnitude;
+     }
+-    m_tempo.Push(flux);
++    // Low-frequency attacks, supported by broadband energy, identify the quarter-note phase
++    // more reliably than spectral flux alone when the hi-hat or guitar plays on the offbeat.
++    const double low = std::log1p(150 * std::sqrt(m_lowPower / m_hop));
++    const double wide = std::log1p(80 * std::sqrt(m_hopPower / m_hop));
++    const double attack = std::max(0.0, low - m_recentLow[m_attackSlot]) +
++                         0.55 * std::max(0.0, wide - m_recentWide[m_attackSlot]);
++    m_recentLow[m_attackSlot] = low;
++    m_recentWide[m_attackSlot] = wide;
++    m_attackSlot = (m_attackSlot + 1) % m_recentLow.size();
++    m_lowPower = m_hopPower = 0;
++    m_tempo.Push(flux, static_cast<float>(attack));
+ }
+ 
+ void AudioAnalyzer::Frame() {
+diff --git a/src/core/audio/analysis.hpp b/src/core/audio/analysis.hpp
+index 721bbf6..f5716dd 100644
+--- a/src/core/audio/analysis.hpp
++++ b/src/core/audio/analysis.hpp
+@@ -4,6 +4,7 @@
+ // Pure C++, no Windows API: the kernel feeds it the samples its own hooks already see (never Apple's audio tap,
+ // which Apple skips for Dolby Atmos). Everything stays in memory: only small frames of numbers leave this file.
+ 
++#include <array>
+ #include <complex>
+ #include <cstddef>
+ #include <cstdint>
+@@ -66,6 +67,9 @@ private:
+ struct TempoEstimate {
+     double bpm = 0;         // 0 when not known yet
+     double confidence = 0;  // 0..1: how far the best peak stands above the average of the range
++    double secondsUntilBeat = 0;
++    double phaseConfidence = 0;
++    std::int64_t outputAtMs = 0;
+ };
+ 
+ // Tempo from an onset-strength envelope sampled at a fixed rate: autocorrelation over the last seconds, weighted
+@@ -78,12 +82,12 @@ public:
+ 
+     explicit TempoEstimator(double seconds = 8.0);
+ 
+-    void Push(float onset);
++    void Push(float onset, float attack = -1);
+     void Reset();
+ 
+     double Seconds() const;
+ 
+-    // Needs at least 3 s of envelope. Worked out again once half a second more of it came in: the analysis is read
++    // Needs at least 3 s of envelope. Worked out again once a quarter second more of it came in: the analysis is read
+     // 20 times a second, under the lock its audio thread feeds through.
+     TempoEstimate Current() const;
+ 
+@@ -92,6 +96,7 @@ private:
+ 
+     size_t m_capacity;
+     std::vector<float> m_ring;
++    std::vector<float> m_attacks;
+     size_t m_next = 0;
+     size_t m_count = 0;
+     std::uint64_t m_pushed = 0;  // onset values since the last reset
+@@ -107,6 +112,7 @@ struct AnalysisFrame {
+     float rms = 0;               // over the last 50 ms, linear
+     float peak = 0;
+     double seconds = 0;  // audio time of the frame since the analysis started
++    std::int64_t outputAtMs = 0;  // estimated output time of the frame centre, if known
+ };
+ 
+ // The whole analysis of one stream of samples: feed it interleaved blocks as they reach the output, read frames.
+@@ -120,7 +126,8 @@ public:
+ 
+     // `scale` multiplies the samples first (1 / player volume for a stream after the volume). The channels are
+     // averaged to mono. A new sample rate restarts the analysis.
+-    void Feed(const float* interleaved, size_t frames, int channels, double sampleRate, float scale = 1.0f);
++    void Feed(const float* interleaved, size_t frames, int channels, double sampleRate, float scale = 1.0f,
++              std::int64_t outputStartMs = 0);
+ 
+     // How many frames were produced since the start. The latest one is Latest().
+     uint64_t FrameCount() const { return m_frameCount; }
+@@ -131,7 +138,11 @@ public:
+     // Audio time fed since the analysis started, on the clock of Hit().seconds.
+     double Seconds() const { return m_rate > 0 ? static_cast<double>(m_samples) / m_rate : 0; }
+ 
+-    TempoEstimate Tempo() const { return m_tempo.Current(); }
++    TempoEstimate Tempo() const {
++        auto tempo = m_tempo.Current();
++        tempo.outputAtMs = m_onsetOutputAtMs;
++        return tempo;
++    }
+     double SampleRate() const { return m_rate; }
+     std::vector<double> BandCentres() const;
+ 
+@@ -151,11 +162,15 @@ private:
+     size_t m_sinceHop = 0;
+     size_t m_sinceFrame = 0;
+     double m_sumSquares = 0;  // over the frame being filled
++    double m_low = 0, m_lowBlend = 0, m_lowPower = 0, m_hopPower = 0;
++    std::array<double, 2> m_recentLow{}, m_recentWide{};
++    size_t m_attackSlot = 0;
+     float m_framePeak = 0;
+     uint64_t m_samples = 0;
+ 
+     SpectrumAnalyzer m_spectrum;
+     Fft m_onsetFft;
++    std::int64_t m_onsetOutputAtMs = 0;
+     std::vector<float> m_onsetWindow;
+     std::vector<std::complex<float>> m_onsetWork;
+     std::vector<float> m_previousMagnitudes;
+diff --git a/src/core/audio/audio_engine.cpp b/src/core/audio/audio_engine.cpp
+index 6888241..4059caa 100644
+--- a/src/core/audio/audio_engine.cpp
++++ b/src/core/audio/audio_engine.cpp
+@@ -29,16 +29,22 @@ AudioEngine::~AudioEngine() {
+     if (m_thread.joinable()) m_thread.join();
+ }
+ 
+-void AudioEngine::FeedAnalysis(const float* interleaved, size_t frames, int channels, double sampleRate, float scale) {
++void AudioEngine::FeedAnalysis(const float* interleaved, size_t frames, int channels, double sampleRate, float scale,
++                               std::int64_t outputStartMs) {
+     if (!AnalysisWanted()) return;
+     std::unique_lock<std::mutex> lock(m_analyzerLock, std::try_to_lock);
+     if (!lock.owns_lock()) return;
+     const uint64_t hits = m_analyzer.Hit().count;
+-    m_analyzer.Feed(interleaved, frames, channels, sampleRate, scale);
++    const auto previousFrame = m_analyzer.FrameCount();
++    m_analyzer.Feed(interleaved, frames, channels, sampleRate, scale, outputStartMs);
+     const BassHit& hit = m_analyzer.Hit();
+-    if (hit.count == hits || !m_bassHit) return;
+-    const double blockStart = m_analyzer.Seconds() - static_cast<double>(frames) / sampleRate;
+-    m_bassHit(hit.force, std::max(0.0, hit.seconds - blockStart));
++    if (hit.count != hits && m_bassHit) {
++        const double blockStart = m_analyzer.Seconds() - static_cast<double>(frames) / sampleRate;
++        m_bassHit(hit.force, std::max(0.0, hit.seconds - blockStart));
++    }
++    const bool ready = m_analyzer.FrameCount() != previousFrame;
++    lock.unlock();
++    if (ready) m_wake.notify_one();
+ }
+ 
+ void AudioEngine::OnBassHit(BassHitSink sink) {
+diff --git a/src/core/audio/audio_engine.hpp b/src/core/audio/audio_engine.hpp
+index 181d41e..b55548e 100644
+--- a/src/core/audio/audio_engine.hpp
++++ b/src/core/audio/audio_engine.hpp
+@@ -39,7 +39,8 @@ public:
+ 
+     // Samples as they leave for the output, interleaved. `scale` brings them to the slider at full (1 / player
+     // volume for a stream that already has it). Never blocks: a block is skipped when the analysis is busy.
+-    void FeedAnalysis(const float* interleaved, size_t frames, int channels, double sampleRate, float scale = 1.0f);
++    void FeedAnalysis(const float* interleaved, size_t frames, int channels, double sampleRate, float scale = 1.0f,
++                      std::int64_t outputStartMs = 0);
+ 
+     // Called on the audio thread for each hit of the bass, with its force (0 to 1) and how long after the start of the
+     // block being fed it plays: it must not block. While the analysis is wanted only.
+diff --git a/src/core/audio/audio_share.cpp b/src/core/audio/audio_share.cpp
+index dc463ca..44589bf 100644
+--- a/src/core/audio/audio_share.cpp
++++ b/src/core/audio/audio_share.cpp
+@@ -74,8 +74,12 @@ void WriteSharedFrame(SharedAudio& block, const AnalysisFrame& frame, const Temp
+     block.peak = frame.peak;
+     block.bpm = tempo.bpm;
+     block.confidence = tempo.confidence;
++    block.secondsUntilBeat = tempo.secondsUntilBeat;
++    block.phaseConfidence = tempo.phaseConfidence;
++    block.tempoOutputAtMs = tempo.outputAtMs;
+     block.frames++;
+     block.frameAtMs = nowMs;
++    block.outputAtMs = frame.outputAtMs;
+     EndWrite(block);
+ }
+ 
+@@ -178,7 +182,7 @@ bool ReadSingStatus(const SharedAudio& block, SingStatus& out) {
+     return true;
+ }
+ 
+-bool ReadShared(const SharedAudio& block, int64_t nowMs, SharedAudioReading& out) {
++bool ReadShared(const SharedAudio& block, int64_t nowMs, SharedAudioReading& out, bool includeFrequencies) {
+     if (!SharedUsable(block)) return false;
+     for (int attempt = 0; attempt < kReadAttempts; attempt++) {
+         uint32_t before = block.sequence.load(std::memory_order_acquire);
+@@ -186,32 +190,43 @@ bool ReadShared(const SharedAudio& block, int64_t nowMs, SharedAudioReading& out
+         SharedAudio copy{};
+         uint32_t bands = std::min<uint32_t>(block.bandCount, SharedAudio::kMaxBands);
+         std::copy_n(block.bandsDb, bands, copy.bandsDb);
+-        std::copy_n(block.bandHz, bands, copy.bandHz);
++        if (includeFrequencies) std::copy_n(block.bandHz, bands, copy.bandHz);
+         copy.rms = block.rms;
+         copy.peak = block.peak;
+         copy.bpm = block.bpm;
+         copy.confidence = block.confidence;
++        copy.secondsUntilBeat = block.secondsUntilBeat;
++        copy.phaseConfidence = block.phaseConfidence;
++        copy.tempoOutputAtMs = block.tempoOutputAtMs;
+         copy.volume = block.volume;
+         copy.momentary = block.momentary;
+         copy.shortTerm = block.shortTerm;
+         copy.frames = block.frames;
+         copy.frameAtMs = block.frameAtMs;
++        copy.outputAtMs = block.outputAtMs;
+         copy.statusAtMs = block.statusAtMs;
+         std::atomic_thread_fence(std::memory_order_acquire);
+         if (block.sequence.load(std::memory_order_relaxed) != before) continue;
+ 
+-        out = SharedAudioReading{};
+         out.frames = copy.frames;
+-        if (copy.frames > 0) out.bandFrequencies.assign(copy.bandHz, copy.bandHz + bands);
++        if (includeFrequencies && copy.frames > 0) out.bandFrequencies.assign(copy.bandHz, copy.bandHz + bands);
++        else out.bandFrequencies.clear();
+         if (copy.frames > 0 && nowMs - copy.frameAtMs <= kFrameFreshMs) {
+-            AnalysisFrame frame;
++            if (!out.frame) out.frame.emplace();
++            auto& frame = *out.frame;
+             frame.bandsDb.assign(copy.bandsDb, copy.bandsDb + bands);
+             frame.rms = copy.rms;
+             frame.peak = copy.peak;
+-            out.frame = std::move(frame);
+-            out.tempo = {copy.bpm, copy.confidence};
++            frame.outputAtMs = copy.outputAtMs;
++            out.frameAtMs = copy.frameAtMs;
++            out.tempo = {copy.bpm, copy.confidence, copy.secondsUntilBeat, copy.phaseConfidence, copy.tempoOutputAtMs};
++        } else {
++            out.frame.reset();
++            out.frameAtMs = 0;
++            out.tempo = {};
+         }
+         out.volume = KnownValue(copy.volume);
++        out.loudness = {};
+         if (copy.statusAtMs > 0 && nowMs - copy.statusAtMs <= kLoudnessFreshMs) {
+             out.loudness = {KnownValue(copy.momentary), KnownValue(copy.shortTerm)};
+         }
+diff --git a/src/core/audio/audio_share.hpp b/src/core/audio/audio_share.hpp
+index 9e57299..c908cf2 100644
+--- a/src/core/audio/audio_share.hpp
++++ b/src/core/audio/audio_share.hpp
+@@ -25,7 +25,7 @@ struct SharedAudio {
+     static constexpr uint32_t kMagic = 0x41414D50;  // "PMAA": the block is Ampify's
+     // Raised when a field moves. It also names the mapping, so builds of two layouts never map the same block, and a
+     // reader that finds another layout in it anyway reads nothing.
+-    static constexpr uint32_t kLayout = 10;
++    static constexpr uint32_t kLayout = 11;
+     static constexpr size_t kMaxBands = 32;
+ 
+     std::atomic<uint32_t> magic;
+@@ -38,11 +38,15 @@ struct SharedAudio {
+     float peak;
+     double bpm;         // 0 when not known
+     double confidence;
++    double secondsUntilBeat;
++    double phaseConfidence;
++    int64_t tempoOutputAtMs;
+     double volume;      // NaN when not seen yet
+     double momentary;   // NaN when unknown
+     double shortTerm;   // NaN when unknown
+     uint64_t frames;    // frames written since the engine started
+     int64_t frameAtMs;  // GetTickCount64 in both processes, so the times compare
++    int64_t outputAtMs; // estimated output time of the latest analysis frame
+     int64_t statusAtMs;
+     std::atomic<int64_t> wantedUntilMs;       // the analysis, written by the interface
+     std::atomic<int64_t> soundWantedUntilMs;  // the sample hooks only (the volume), written by the interface
+@@ -145,6 +149,7 @@ bool ReadSingStatus(const SharedAudio& block, SingStatus& out);
+ 
+ struct SharedAudioReading {
+     std::optional<AnalysisFrame> frame;  // the newest frame, while it is less than 300 ms old (the music plays)
++    int64_t frameAtMs = 0;
+     uint64_t frames = 0;                 // count of frames written: a new value is a new frame
+     std::vector<double> bandFrequencies;  // of the last frame written, fresh or not; empty before the first
+     TempoEstimate tempo;
+@@ -153,7 +158,7 @@ struct SharedAudioReading {
+ };
+ 
+ // False when the block is not readable now (another layout, or a write that lasted through every retry).
+-bool ReadShared(const SharedAudio& block, int64_t nowMs, SharedAudioReading& out);
++bool ReadShared(const SharedAudio& block, int64_t nowMs, SharedAudioReading& out, bool includeFrequencies = true);
+ 
+ BeatHit ReadSharedBeat(const SharedAudio& block);
+ 
+diff --git a/src/core/audio/sample_path.cpp b/src/core/audio/sample_path.cpp
+index 28fe3a9..e936df2 100644
+--- a/src/core/audio/sample_path.cpp
++++ b/src/core/audio/sample_path.cpp
+@@ -68,10 +68,11 @@ SampleStage* SamplePath::SecondStreamStage(int sampleRate) {
+     return &m_secondEq;
+ }
+ 
+-void SamplePath::AfterStream(const float* samples, size_t frames, int channels, int sampleRate, float playerVolume) {
++void SamplePath::AfterStream(const float* samples, size_t frames, int channels, int sampleRate, float playerVolume,
++                             std::int64_t outputStartMs) {
+     float scale = Unscale(playerVolume);
+     if (scale == 0.0f) return;
+-    m_engine.FeedAnalysis(samples, frames, channels, sampleRate, scale);
++    m_engine.FeedAnalysis(samples, frames, channels, sampleRate, scale, outputStartMs);
+ }
+ 
+ SampleStage* SamplePath::ObjectStage(int sampleRate) {
+diff --git a/src/core/audio/sample_path.hpp b/src/core/audio/sample_path.hpp
+index 94de2b7..3296762 100644
+--- a/src/core/audio/sample_path.hpp
++++ b/src/core/audio/sample_path.hpp
+@@ -60,7 +60,8 @@ public:
+     // The same equalizer for a second stereo stream that plays at the same time, on a thread of its own (AutoMix).
+     SampleStage* SecondStreamStage(int sampleRate);
+     // After the gain, the equalizer and the knee: the analysis sees what is heard, slider at full.
+-    void AfterStream(const float* samples, size_t frames, int channels, int sampleRate, float playerVolume);
++    void AfterStream(const float* samples, size_t frames, int channels, int sampleRate, float playerVolume,
++                     std::int64_t outputStartMs = 0);
+ 
+     // ---- Dolby Atmos spatial objects (before the slider volume) ----
+ 
+diff --git a/src/core/natives/music.cpp b/src/core/natives/music.cpp
+index f394390..fd8f6ce 100644
+--- a/src/core/natives/music.cpp
++++ b/src/core/natives/music.cpp
+@@ -2,14 +2,22 @@
+ // as the player tells it about the one playing. The kernel talks to Apple's public web API itself (src/core/player/apple_web.*),
+ // so the element needs no network permission and never sees the token.
+ 
++#include <cmath>
+ #include <string>
+ #include <vector>
+ 
+ #include "../api/bridge.hpp"
+ #include "../api/module.hpp"
+ #include "../player/apple_web.hpp"
++#include "../player/now_playing.hpp"
++#include "../theme/cover_beat.hpp"
++#include "../theme/cover_audio_motion.hpp"
+ #include "http.hpp"
+ 
++#if defined(_WIN32)
++#include <windows.h>
++#endif
++
+ namespace ampify::natives {
+ 
+ namespace {
+@@ -29,6 +37,94 @@ std::vector<std::string> SplitIds(const std::string& text) {
+ }  // namespace
+ 
+ struct MusicNatives : ScriptBridge {
++    AMPIFY_NATIVE(CoverBeatClock) {
++        ScriptExtension* ext = Owner(ctx);
++        JSValue failure = JS_UNDEFINED;
++        if (!Require(ctx, ext, "player.read", &failure)) return failure;
++        if (ext->manifest().kind != ElementKind::Theme) return JS_NULL;
++#if defined(_WIN32)
++        const auto now = CurrentNowPlaying();
++        if (now.trackKey.empty()) return JS_NULL;
++        JSValue clock = JS_NewArray(ctx);
++        JS_SetPropertyUint32(ctx, clock, 0, JS_NewStringLen(ctx, now.catalogId.data(), now.catalogId.size()));
++        JS_SetPropertyUint32(ctx, clock, 1, JS_NewInt64(ctx, now.PositionAt(static_cast<int64_t>(GetTickCount64()))));
++        JS_SetPropertyUint32(ctx, clock, 2, JS_NewBool(ctx, now.playing && now.moving));
++        return clock;
++#else
++        return JS_NULL;
++#endif
++    }
++
++    AMPIFY_NATIVE(CoverBeatLevel) {
++        ScriptExtension* ext = Owner(ctx);
++        JSValue failure = JS_UNDEFINED;
++        if (!Require(ctx, ext, "player.read", &failure)) return failure;
++        if (ext->manifest().kind != ElementKind::Theme) {
++            return Throw(ctx, "PermissionDenied", "only the active theme can drive its artwork");
++        }
++        if (argc > 0 && JS_IsNull(argv[0])) {
++            theme::g_coverBeat.Clear();
++            return JS_TRUE;
++        }
++        double level = 0;
++        if (argc < 1 || JS_ToFloat64(ctx, &level, argv[0]) != 0 || !std::isfinite(level) || level < 0 || level > 1) {
++            return Throw(ctx, "RangeError", "cover beat level must be between 0 and 1");
++        }
++        theme::CoverMotion motion{level};
++        double* axes[] = {&motion.x, &motion.y, &motion.angle};
++        for (int i = 0; i < 3 && i + 1 < argc; ++i) {
++            if (JS_ToFloat64(ctx, axes[i], argv[i + 1]) != 0 || !std::isfinite(*axes[i]) ||
++                std::abs(*axes[i]) > 1) {
++                return Throw(ctx, "RangeError", "cover motion axes must be between -1 and 1");
++            }
++        }
++        if (argc > 4 && (JS_ToFloat64(ctx, &motion.bpm, argv[4]) != 0 || !std::isfinite(motion.bpm) ||
++                         motion.bpm < 0 || motion.bpm > 300)) {
++            return Throw(ctx, "RangeError", "cover tempo must be between 0 and 300 BPM");
++        }
++        theme::g_coverBeat.Publish(motion);
++        return JS_TRUE;
++    }
++    AMPIFY_NATIVE(CoverMotionSettings) {
++        ScriptExtension* ext = Owner(ctx);
++        JSValue failure = JS_UNDEFINED;
++        if (!Require(ctx, ext, "player.read", &failure)) return failure;
++        if (ext->manifest().kind != ElementKind::Theme) {
++            return Throw(ctx, "PermissionDenied", "only the active theme can tune its artwork");
++        }
++        theme::CoverMotionSettings settings;
++        if (argc > 0 && JS_IsNull(argv[0])) {
++            theme::g_coverBeat.Configure(settings);
++            return JS_TRUE;
++        }
++        if (argc < 7) return Throw(ctx, "TypeError", "cover motion settings require seven values");
++        const auto readNumber = [&](int index, double& value, double minimum, double maximum) {
++            return JS_ToFloat64(ctx, &value, argv[index]) == 0 && std::isfinite(value) &&
++                   value >= minimum && value <= maximum;
++        };
++        double source = 0;
++        if (!readNumber(0, settings.strength, 0, 1.5) ||
++            !readNumber(1, settings.voiceSmoothing, 0, 1) ||
++            !readNumber(2, settings.timingTrimMs, -100, 100) ||
++            !readNumber(3, source, 0, 2) || source != std::floor(source) ||
++            !JS_IsBool(argv[4]) || !JS_IsBool(argv[5]) || !JS_IsBool(argv[6])) {
++            return Throw(ctx, "RangeError", "invalid cover motion setting");
++        }
++        settings.source = static_cast<theme::CoverSyncSource>(static_cast<int>(source));
++        settings.beatPulses = JS_ToBool(ctx, argv[4]) == 1;
++        settings.instrumentMotion = JS_ToBool(ctx, argv[5]) == 1;
++        settings.balanced = JS_ToBool(ctx, argv[6]) == 1;
++        if (argc > 7) {
++            double effects = 0;
++            if (!readNumber(7, effects, 0, theme::AllCoverEffects) || effects != std::floor(effects)) {
++                return Throw(ctx, "RangeError", "invalid cover effect flags");
++            }
++            settings.effects = static_cast<unsigned>(effects);
++            settings.customEffects = true;
++        }
++        theme::g_coverBeat.Configure(settings);
++        return JS_TRUE;
++    }
+     // native.musicAnalysis(idsCommaSeparated, storefront): a request whose answer is {"items":{...}}.
+     AMPIFY_NATIVE(MusicAnalysis) {
+         ScriptExtension* ext = Owner(ctx);
+@@ -54,6 +150,9 @@ struct MusicNatives : ScriptBridge {
+ 
+ void DefineMusic(api::NativeScope& scope) {
+     scope.Function("musicAnalysis", MusicNatives::MusicAnalysis, 2);
++    scope.Function("coverBeatLevel", MusicNatives::CoverBeatLevel, 6);
++    scope.Function("coverBeatClock", MusicNatives::CoverBeatClock, 0);
++    scope.Function("coverMotionSettings", MusicNatives::CoverMotionSettings, 8);
+ }
+ 
+ }  // namespace ampify::natives
+diff --git a/src/core/player/now_playing.hpp b/src/core/player/now_playing.hpp
+index 3dbe98a..acb3966 100644
+--- a/src/core/player/now_playing.hpp
++++ b/src/core/player/now_playing.hpp
+@@ -24,6 +24,8 @@ struct NowPlaying {
+     double rate = 1;                       // Apple's player speed
+     std::shared_ptr<const Lyrics> lyrics;  // of trackKey, null until Apple has them
+ 
++    std::string catalogId;
++
+     // The position at `nowMs` on the same clock as atMs: it moves on at the player's speed while the song is heard
+     // moving.
+     int64_t PositionAt(int64_t nowMs) const { return ExtrapolatePosition(positionMs, atMs, nowMs, moving, rate); }
+diff --git a/src/core/prelude/music.cpp b/src/core/prelude/music.cpp
+index 8c27cd9..c819b4a 100644
+--- a/src/core/prelude/music.cpp
++++ b/src/core/prelude/music.cpp
+@@ -30,6 +30,9 @@ const char kMusic[] = R"AMPIFYJS(
+   };
+ 
+   Ampify.music = Object.freeze({
++    coverBeatLevel(level, x = 0, y = 0, angle = 0, bpm = 0) { return native.coverBeatLevel(level, x, y, angle, bpm); },
++    coverBeatClock() { return native.coverBeatClock(); },
++    coverMotionSettings(...settings) { return native.coverMotionSettings(...settings); },
+     // ids: catalog ids (track.catalogId, a queue entry's catalogId), one or a list. Resolves with an object keyed by
+     // id; a song Apple has not analysed is missing from it. Rejects with the reason when Apple cannot be reached.
+     analysis(ids, options = {}) {
+diff --git a/src/core/prelude/react.cpp b/src/core/prelude/react.cpp
+index 97d4d12..fc395f7 100644
+--- a/src/core/prelude/react.cpp
++++ b/src/core/prelude/react.cpp
+@@ -396,7 +396,7 @@ const char kReact[] = R"AMPIFYJS(
+   function targetOf(target) {
+     let kind;
+     let id;
+-    if (target === "popup" || target === "fullscreen") {
++)AMPIFYJS" R"AMPIFYJS(    if (target === "popup" || target === "fullscreen") {
+       kind = target;
+       id = "main";
+     } else if (typeof target === "string" && target.indexOf(":") > 0) {
+diff --git a/src/core/prelude/ui.cpp b/src/core/prelude/ui.cpp
+index 5ba7d0c..f696262 100644
+--- a/src/core/prelude/ui.cpp
++++ b/src/core/prelude/ui.cpp
+@@ -175,7 +175,7 @@ const char kUi[] = R"AMPIFYJS(
+   const hoverListeners = new Set();
+   const onHover = (fn) => {
+     if (typeof fn !== "function") throw new TypeError("ui: onHover expects a function");
+-    hoverListeners.add(fn);
++)AMPIFYJS" R"AMPIFYJS(    hoverListeners.add(fn);
+     native.uiPlaybarHover(true);
+     return () => {
+       if (hoverListeners.delete(fn) && hoverListeners.size === 0) native.uiPlaybarHover(false);
+diff --git a/src/core/theme/cover_audio_motion.hpp b/src/core/theme/cover_audio_motion.hpp
+new file mode 100644
+index 0000000..b7efd10
+--- /dev/null
++++ b/src/core/theme/cover_audio_motion.hpp
+@@ -0,0 +1,227 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <span>
++
++namespace ampify::theme {
++
++inline double CoverAudibleMotion(double previous, float rms, float peak, double seconds) {
++    // Keep quiet recordings responsive while rejecting digital silence and low-level noise.
++    const double signal = std::max<double>(rms, peak * 0.23);
++    const double target = std::clamp((signal - 0.00065) / 0.0014, 0.0, 1.0);
++    const double time = target > previous ? 0.020 : 0.034;
++    const double gain = target + (previous - target) * std::exp(-seconds / time);
++    return gain < 0.02 ? 0.0 : gain;
++}
++
++// The mixed spectrum provides movement cues. These are not isolated stems.
++class CoverAudioMotion {
++public:
++    void Observe(std::span<const float> bands, double seconds, double voiceSmoothing = 0.85) {
++        if (bands.size() != m_previous.size()) return;
++        std::array<double, 16> rise{};
++        std::array<double, 16> level{};
++        for (size_t i = 0; i < bands.size(); ++i) {
++            level[i] = std::clamp((bands[i] + 64.0) / 48.0, 0.0, 1.0);
++            rise[i] = m_ready ? std::max(0.0, level[i] - m_previous[i]) : 0.0;
++        }
++        m_previous = level;
++        m_ready = true;
++
++        const auto average = [](const auto& values, size_t begin, size_t end) {
++            double sum = 0;
++            for (size_t i = begin; i < end; ++i) sum += values[i];
++            return sum / (end - begin);
++        };
++        const double lowAttack = std::clamp(average(rise, 0, 4) * 5, 0.0, 1.0);
++        const double highAttack = std::clamp(average(rise, 8, 16) * 6, 0.0, 1.0);
++        const double midAttack = std::clamp(average(rise, 4, 11) * 5, 0.0, 1.0);
++        const double bass = average(level, 0, 4);
++        const double presence = average(level, 5, 12);
++        const double mellow = presence * (1 - 0.75 * std::max(highAttack, midAttack));
++        const double vocalLike = std::clamp(m_levels[3] * 2.7 * (1 - std::max(lowAttack, highAttack)), 0.0, 1.0);
++
++        // Drums give a short vertical kick, bass gives a longer swell, articulated
++        // midrange creates a lateral tug, and sustained mids give a slower lift.
++        m_target = {
++            std::max(lowAttack, highAttack * (0.30 + 0.45 * std::max(lowAttack, midAttack))),
++            std::clamp(bass * 0.72 + lowAttack * 0.28, 0.0, 1.0),
++            std::clamp(midAttack * (1 - highAttack * 0.65) * (1 - vocalLike * voiceSmoothing), 0.0, 1.0),
++            mellow,
++            std::clamp(highAttack - 0.42 * lowAttack - 0.26 * midAttack, 0.0, 1.0),
++            std::clamp(midAttack * 0.78 + highAttack * 0.35 - lowAttack * 0.38, 0.0, 1.0),
++            std::clamp((average(level, 0, 16) - 0.24) * 2.6 + lowAttack * 0.16, 0.0, 1.0)
++        };
++        if (midAttack > 0.28 && m_sinceStrum > 0.18) {
++            m_strumDirection *= -1;
++            m_sinceStrum = 0;
++        }
++        m_sinceStrum += seconds;
++        m_frameAge = 0;
++    }
++
++    void Advance(double seconds, bool playing, double voiceSmoothing = 0.85) {
++        const std::array<double, 7> attacks{0.025, 0.11, 0.035, 0.17 + 0.25 * voiceSmoothing, 0.018, 0.020, 0.85};
++        const std::array<double, 7> releases{0.12, 0.37, 0.17, 0.30 + 0.42 * voiceSmoothing, 0.11, 0.10, 1.5};
++        m_frameAge += seconds;
++        const bool fresh = playing && m_frameAge < 0.18;
++        if (!fresh) m_ready = false;
++        for (size_t i = 0; i < m_levels.size(); ++i) {
++            const double target = fresh ? m_target[i] : 0.0;
++            const double time = target > m_levels[i] ? attacks[i] : releases[i];
++            m_levels[i] += (target - m_levels[i]) * (1 - std::exp(-seconds / time));
++        }
++    }
++
++    double Drums() const { return m_levels[0]; }
++    double Bass() const { return m_levels[1]; }
++    double Strum() const { return m_levels[2] * m_strumDirection; }
++    double Sustain() const { return m_levels[3]; }
++    double BrightAttack() const { return m_levels[4]; }
++    double Snare() const { return m_levels[5]; }
++    double Density() const { return m_levels[6]; }
++
++private:
++    std::array<double, 16> m_previous{};
++    std::array<double, 7> m_target{};
++    std::array<double, 7> m_levels{};
++    double m_frameAge = 0;
++    double m_sinceStrum = 1;
++    double m_strumDirection = 1;
++    bool m_ready = false;
++};
++
++struct CoverAudioPose {
++    double audible = 0;
++    double drums = 0;
++    double bass = 0;
++    double strum = 0;
++    double sustain = 0;
++    double bright = 0;
++    double snare = 0;
++    double density = 0;
++};
++
++enum CoverEffect : unsigned {
++    CoverRecoil = 1u, CoverDrift = 2u, CoverParallax = 4u,
++    CoverShimmer = 8u, CoverSections = 16u, CoverRipple = 32u,
++    CoverStrumShear = 64u, AllCoverEffects = 127u,
++};
++
++struct CoverEffectPose {
++    double x = 0, y = 0, tilt = 0, width = 1, shear = 0;
++    double parallax = 0, parallaxX = 0, shimmer = 0, ripple = 0, ripplePhase = 0;
++};
++
++class CoverEffectsMotion {
++public:
++    CoverEffectPose Advance(const CoverAudioPose& cue, double beat, double bpm, double seconds, unsigned effects) {
++        if (cue.audible <= 0 || effects == 0) {
++            *this = {};
++            return {};
++        }
++        const double dt = std::clamp(seconds, 0.0, 0.1);
++        const double activity = effects & CoverSections ? 0.62 + cue.density * 0.65 : 1.0;
++        const double beatRate = bpm > 0 ? std::clamp(bpm / 60, 0.65, 3.6) : 1.2;
++        const double hit = std::max(cue.drums, beat * 0.78);
++        m_hitAge += std::max(0.0, seconds);
++        if (hit > 0.54 && hit - m_previousHit > 0.07 && m_hitAge >= 0.24) {
++            m_hitAge = 0;
++            m_hit = hit;
++            m_direction = -m_direction;
++        }
++        m_previousHit = hit;
++        m_phase = std::fmod(m_phase + dt * (0.18 + 0.18 * beatRate) * (0.55 + cue.sustain), 6.2831853);
++        const double drift = std::sin(m_phase) * cue.sustain;
++        CoverEffectPose pose;
++        pose.width = activity;
++        if (effects & CoverRecoil) {
++            const double recoil = m_hitAge < 0.55 ? m_hit * std::exp(-m_hitAge * 12) * std::cos(m_hitAge * 19) : 0;
++            pose.x += recoil * 0.22 * m_direction;
++            pose.y += recoil * 0.56;
++            pose.tilt += (recoil * 0.13 + cue.snare * 0.32) * m_direction;
++        }
++        if (effects & CoverDrift) {
++            pose.x += drift * 0.68;
++            pose.y -= (0.26 + 0.18 * std::sin(m_phase * 2)) * cue.sustain;
++            pose.tilt += drift * 0.16;
++        }
++        if (effects & CoverParallax) {
++            pose.parallax = std::clamp((cue.bass - 0.12) * 0.64 * activity, 0.0, 0.40);
++            pose.parallaxX = -0.55 * drift + 0.36 * std::sin(m_phase) * cue.bass;
++        }
++        if (effects & CoverShimmer) pose.shimmer = std::clamp(cue.bright * 0.41 * activity, 0.0, 0.32);
++        if (effects & CoverStrumShear) pose.shear = std::clamp(cue.strum * 2.1, -1.0, 1.0);
++        if ((effects & CoverRipple) && m_hit > 0.65 && m_hitAge < 0.32) {
++            pose.ripplePhase = m_hitAge / 0.32;
++            pose.ripple = m_hit * std::sin(pose.ripplePhase * 3.14159265) * 0.28;
++        }
++        return pose;
++    }
++
++private:
++    double m_hit = 0;
++    double m_hitAge = 1;
++    double m_previousHit = 0;
++    double m_direction = 1;
++    double m_phase = 0;
++};
++
++class CoverOutputDelay {
++public:
++    static constexpr std::int64_t kFallbackDelayMs = 125;
++
++    std::int64_t Observe(std::int64_t outputAtMs, std::int64_t publishedAtMs, std::int64_t nowMs) {
++        if (outputAtMs <= 0) {
++            *this = {};
++            return kFallbackDelayMs;
++        }
++        const auto lead = std::clamp<std::int64_t>(outputAtMs - publishedAtMs, -200, 300);
++        if (!m_ready) {
++            m_history.fill(lead);
++            m_ready = true;
++        }
++        m_history[m_next] = lead;
++        m_next = (m_next + 1) % m_history.size();
++        auto sorted = m_history;
++        std::sort(sorted.begin(), sorted.end());
++        return std::clamp<std::int64_t>(sorted[sorted.size() / 2] - (nowMs - publishedAtMs), 0, 300);
++    }
++
++private:
++    std::array<std::int64_t, 3> m_history{};
++    size_t m_next = 0;
++    bool m_ready = false;
++};
++
++class CoverAudioDelay {
++public:
++    void Clear() { m_count = m_next = 0; }
++
++    CoverAudioPose Update(std::int64_t nowMs, CoverAudioPose pose,
++                          std::int64_t delayMs = CoverOutputDelay::kFallbackDelayMs) {
++        m_pending[m_next] = {nowMs, pose};
++        m_next = (m_next + 1) % m_pending.size();
++        m_count = std::min(m_count + 1, m_pending.size());
++        const auto target = nowMs - std::clamp<std::int64_t>(delayMs, 0, 300);
++        for (size_t age = 1; age <= m_count; ++age) {
++            const auto& frame = m_pending[(m_next + m_pending.size() - age) % m_pending.size()];
++            if (frame.atMs <= target) return frame.pose;
++        }
++        return {};
++    }
++
++private:
++    struct Frame {
++        std::int64_t atMs;
++        CoverAudioPose pose;
++    };
++    std::array<Frame, 64> m_pending{};
++    size_t m_count = 0;
++    size_t m_next = 0;
++};
++
++}  // namespace ampify::theme
+diff --git a/src/core/theme/cover_beat.hpp b/src/core/theme/cover_beat.hpp
+new file mode 100644
+index 0000000..ae92f15
+--- /dev/null
++++ b/src/core/theme/cover_beat.hpp
+@@ -0,0 +1,84 @@
++#pragma once
++
++#include <cmath>
++#include <algorithm>
++#include <chrono>
++#include <mutex>
++#include <optional>
++
++namespace ampify::theme {
++
++struct CoverMotion {
++    double pulse = 0;
++    double x = 0;
++    double y = 0;
++    double angle = 0;
++    double bpm = 0;
++};
++
++enum class CoverSyncSource { Automatic, Live, Catalog };
++
++struct CoverMotionSettings {
++    double strength = 1;
++    double voiceSmoothing = 0.85;
++    double timingTrimMs = 0;
++    CoverSyncSource source = CoverSyncSource::Automatic;
++    bool beatPulses = true;
++    bool instrumentMotion = true;
++    bool balanced = false;
++    unsigned effects = 0;
++    bool customEffects = false;
++};
++
++struct CoverBeatState {
++    std::optional<CoverMotion> grid;
++    CoverMotionSettings settings;
++};
++
++inline bool CoverTempoDisagrees(double gridBpm, double liveBpm, double confidence) {
++    if (gridBpm <= 0 || liveBpm <= 0 || confidence < 0.36) return false;
++    double ratio = liveBpm / gridBpm;
++    if (ratio > 1.75) ratio /= 2;
++    if (ratio < 0.57) ratio *= 2;
++    return std::abs(ratio - 1) >= 0.16;
++}
++
++// The theme script publishes a short-lived envelope from the catalog beat grid.
++// If the script stops or the grid is unavailable, the renderer can use live audio.
++class CoverBeat {
++public:
++    void Clear() {
++        std::lock_guard lock(m_mutex);
++        m_written = {};
++    }
++
++    void Publish(CoverMotion value) {
++        std::lock_guard lock(m_mutex);
++        m_value = value;
++        m_written = std::chrono::steady_clock::now();
++    }
++
++    void Configure(CoverMotionSettings settings) {
++        std::lock_guard lock(m_mutex);
++        m_settings = settings;
++    }
++
++    CoverBeatState Read() {
++        std::lock_guard lock(m_mutex);
++        const auto age = std::chrono::steady_clock::now() - m_written;
++        CoverBeatState state{std::nullopt, m_settings};
++        if (age <= std::chrono::milliseconds(150)) state.grid = m_value;
++        return state;
++    }
++
++
++private:
++    std::mutex m_mutex;
++    CoverMotion m_value;
++    CoverMotionSettings m_settings;
++    std::chrono::steady_clock::time_point m_written{};
++};
++
++inline CoverBeat g_coverBeat;
++
++}  // namespace ampify::theme
+diff --git a/src/core/theme/properties.cpp b/src/core/theme/properties.cpp
+index d5d9a39..8d563bf 100644
+--- a/src/core/theme/properties.cpp
++++ b/src/core/theme/properties.cpp
+@@ -95,11 +95,11 @@ constexpr std::array<PropertySpec, 62> kProperties{{
+ // What a decor takes (AppliesToDecor). Image has no CornerRadius, Padding or brush of its own; Foreground is the
+ // colour of bars(n), and an image ignores it. A transition animates a decor whose values change while its picture
+ // stays (a setting switched).
+-constexpr std::array<std::string_view, 22> kDecorProperties{
++constexpr std::array<std::string_view, 23> kDecorProperties{
+     kContentProperty, "Width", "Height", "MinWidth", "MaxWidth", "MinHeight", "MaxHeight", "Margin", "Opacity",
+     "Visibility", "HorizontalAlignment", "VerticalAlignment", "Grid.Row", "Grid.Column", "Grid.RowSpan",
+     "Grid.ColumnSpan", "Canvas.ZIndex", "RenderTransform", "RenderTransformOrigin", "Animation", "Foreground",
+-    "Transition",
++    "Transition", "Blur",
+ };
+ 
+ // The words of the Keyword properties and the XAML member each one becomes. XAML aligns `Left` to the start of the
+@@ -522,7 +522,7 @@ Conversion ConvertThickness(std::string_view raw, bool allowNegative) {
+ 
+ // Reads one function of `filter` into `parts`; the problem when it does not read.
+ std::optional<std::string> ReadFilterItem(std::string_view item, const ValueContext& context, FilterParts& parts) {
+-    constexpr double kMaxBlur = 20;
++    constexpr double kMaxBlur = 35;
+     constexpr double kMaxEdge = 0.5;
+     const size_t open = item.find('(');
+     const std::string name = open == std::string_view::npos ? "" : ToLowerAscii(TrimSpace(item.substr(0, open)));
+@@ -531,7 +531,7 @@ std::optional<std::string> ReadFilterItem(std::string_view item, const ValueCont
+     const std::vector<std::string_view> args = SplitArguments(*inside);
+     if (name == "blur" && args.size() == 1 && !parts.radius) {
+         parts.radius = ParsePixels(TrimSpace(args[0]));
+-        if (!parts.radius || *parts.radius < 0 || *parts.radius > kMaxBlur) return "blur outside 0 to 20 px";
++        if (!parts.radius || *parts.radius < 0 || *parts.radius > kMaxBlur) return "blur outside 0 to 35 px";
+         return std::nullopt;
+     }
+     if (name == "edges") {
+diff --git a/src/core/theme/properties.hpp b/src/core/theme/properties.hpp
+index 9261752..b0d8e16 100644
+--- a/src/core/theme/properties.hpp
++++ b/src/core/theme/properties.hpp
+@@ -38,7 +38,7 @@ enum class PropertyKind {
+     Transform,   // scale(x[, y]) rotate(<deg>) translate(x[, y]) and their X / Y forms, or none
+     TransformOrigin,  // one or two percentages or keywords (left, center, right, top, bottom)
+     Shadow,      // a depth in pixels from 0 to 100 (ThemeShadow and Translation Z), or none
+-    Filter,      // `blur(<px>) [edges(<%> [<%>])]`, from 0 to 20 px, and the colour filters (saturate, grayscale, sepia,
++    Filter,      // `blur(<px>) [edges(<%> [<%>])]`, from 0 to 35 px, and the colour filters (saturate, grayscale, sepia,
+                  // brightness, contrast, invert, hue-rotate, tint, duotone), or none: the element drawn filtered
+                  // (ValueKind::Blur)
+     Transition,  // `<property> <duration> [easing], ...` for transform, opacity, background, filter or all; or none
+diff --git a/src/core/theme/properties_effects.cpp b/src/core/theme/properties_effects.cpp
+index d54261e..a37a33f 100644
+--- a/src/core/theme/properties_effects.cpp
++++ b/src/core/theme/properties_effects.cpp
+@@ -269,6 +269,10 @@ Conversion ConvertContent(std::string_view raw, const ValueContext& context) {
+     std::string_view text = TrimSpace(raw);
+     std::string lowered = ToLowerAscii(text);
+     if (lowered == "none" || lowered == "normal") return Ok(ValueKind::Image, "");
++    if (lowered == "beat-artwork") {
++        if (!context.allowImages) return Fail("images are turned off (assets part of the theme)");
++        return Ok(ValueKind::Image, std::string(kBeatArtworkContent));
++    }
+     if (lowered.starts_with("bars(") && lowered.back() == ')') return ConvertBars(lowered, text);
+     if (lowered.starts_with("artwork") && (lowered.size() == 7 || lowered[7] == ' ')) return ConvertArtwork(text, context);
+     if (lowered == "immersion") {
+diff --git a/src/core/theme/replay.cpp b/src/core/theme/replay.cpp
+index 113e14e..7f24d55 100644
+--- a/src/core/theme/replay.cpp
++++ b/src/core/theme/replay.cpp
+@@ -336,8 +336,11 @@ std::unique_ptr<ReplayBackend> ReplayBackend::Load(std::string_view text, std::s
+         const Json* width = window->Find("width");
+         const Json* height = window->Find("height");
+         const Json* folded = window->Find("sidebarFolded");
++        const Json* over = window->Find("sidebarOverPages");
+         if (width && width->AsNumber() && height && height->AsNumber()) {
+-            backend->m_window = ViewSize{*width->AsNumber(), *height->AsNumber(), folded && folded->AsBool() && *folded->AsBool()};
++            backend->m_window = ViewSize{*width->AsNumber(), *height->AsNumber(),
++                                         folded && folded->AsBool() && *folded->AsBool(),
++                                         over && over->AsBool() && *over->AsBool()};
+         }
+     }
+     if (const Json* resources = json->Find("resources"); resources && resources->AsArray()) {
+@@ -677,6 +680,7 @@ DecorChange ReplayBackend::SetDecor(NodeId id, PseudoElement slot, const Decor*
+     if (!decor) return m_decors.erase(key) ? DecorChange::Applied : DecorChange::Unchanged;
+     if (index < 0 || !m_nodes[index].reachable || !m_nodes[index].panel) return DecorChange::Refused;
+     if (!decor->image.starts_with(kBarsContent) && !decor->image.starts_with(kArtworkImage) &&
++        decor->image != kBeatArtworkContent &&
+         !decor->image.starts_with(kImmersionContent)) {
+         std::string path = decor->image.substr(0, decor->image.find('|'));
+         std::error_code error;
+diff --git a/src/core/theme/tree.hpp b/src/core/theme/tree.hpp
+index 05a4e27..5d31d9a 100644
+--- a/src/core/theme/tree.hpp
++++ b/src/core/theme/tree.hpp
+@@ -113,6 +113,7 @@ inline constexpr std::string_view kTemplateProperty = "Template";
+ 
+ // The path of an Image value that stands for the artwork of the song playing (`background: artwork` in user.css).
+ inline constexpr std::string_view kArtworkImage = "artwork:";
++inline constexpr std::string_view kBeatArtworkContent = "beat-artwork:";
+ 
+ // The third part of an Acrylic value that makes it Ampify's liquid glass: "#AARRGGBB;opacity;glass,blur,saturation".
+ inline constexpr std::string_view kLiquidGlass = "glass";
+diff --git a/src/kernel/kernel.cpp b/src/kernel/kernel.cpp
+index b41e4a6..46168d9 100644
+--- a/src/kernel/kernel.cpp
++++ b/src/kernel/kernel.cpp
+@@ -78,9 +78,9 @@ void ServiceReloadRequests(const std::filesystem::path& kit, ampify::ReloadWatch
+     }
+ 
+     std::vector<ampify::ReloadRequest> requests = watcher.Requests(text);
+-    if (requests.empty()) return;
+-
++    // Theme settings also change through the style engine without a script restart.
+     settings.Load(kit / "settings.txt");
++    if (requests.empty()) return;
+     loader.Apply(requests, settings);
+ }
+ 
+diff --git a/src/win/audio/audio_hooks.cpp b/src/win/audio/audio_hooks.cpp
+index fbaef62..a2b1ecf 100644
+--- a/src/win/audio/audio_hooks.cpp
++++ b/src/win/audio/audio_hooks.cpp
+@@ -509,11 +509,35 @@ float AppliedGain() { return g_policyGain.load() * ElementGains().Linear(); }
+ 
+ // The stereo samples of one block: measured, then gained, equalized and limited in place.
+ void ProcessStream(IAudioRenderClient* self, float* samples, UINT32 count) {
+-    // AutoMix first: the leveler, the equalizer and the analysis then see this stream as it is heard.
+-    if (detail::AutoMixOpen()) {
+-        detail::AutoMixMain(samples, count, g_meteredRate.load(), g_meteredNumber.load(std::memory_order_relaxed),
+-                            QueuedFrames(g_meteredClient.load()));
++    const bool mixOpen = detail::AutoMixOpen();
++    const bool timingWanted = audio::ProcessAudio().AnalysisWanted();
++    const int rate = g_meteredRate.load();
++    const auto stream = g_meteredNumber.load(std::memory_order_relaxed);
++    struct QueueClock {
++        std::uint64_t stream = 0;
++        std::int64_t measuredAt = 0;
++        double nextOutputMs = 0;
++    };
++    thread_local QueueClock queue;
++    std::int64_t outputStartMs = 0;
++    UINT32 padding = 0;
++    if (mixOpen || timingWanted) {
++        const auto now = static_cast<std::int64_t>(GetTickCount64());
++        if (mixOpen || stream != queue.stream || now - queue.measuredAt >= 50 ||
++            (queue.nextOutputMs > 0 && queue.nextOutputMs < now - 15)) {
++            auto* client = g_meteredClient.load();
++            const bool read = client && SUCCEEDED(client->GetCurrentPadding(&padding));
++            queue = {stream, now, read && rate > 0 ? now + padding * 1000.0 / rate : 0};
++        }
++        if (queue.nextOutputMs > 0 && rate > 0) {
++            if (timingWanted) outputStartMs = static_cast<std::int64_t>(std::lround(queue.nextOutputMs));
++            queue.nextOutputMs += count * 1000.0 / rate;
++        }
++    } else {
++        queue = {};
+     }
++    // AutoMix first: the leveler, the equalizer and the analysis then see this stream as it is heard.
++    if (mixOpen) detail::AutoMixMain(samples, count, rate, stream, padding);
+     // Sing before the meters and the gain: they then measure the song as it is heard, voice turned down.
+     detail::SingMain(samples, count, g_meteredRate.load());
+     const bool audible = std::any_of(samples, samples + count * 2, [](float s) { return std::fabs(s) > 1e-4f; });
+@@ -526,11 +550,10 @@ void ProcessStream(IAudioRenderClient* self, float* samples, UINT32 count) {
+ 
+     // Ampify.audio: the loudness before the gain; the equalizer after the gain and before the knee (inside
+     // ApplyCurve, inactive while flat); the analysis on what leaves for Windows.
+-    const int rate = g_meteredRate.load();
+     g_samplePath.BeforeStream(samples, count, 2, rate, volume);
+     bool unity = g_streamRamp.Curve(count, AppliedGain() * AppleFade(count, rate), g_streamCurve);
+     audio::ApplyCurve(samples, count, 2, g_streamCurve, unity, g_samplePath.StreamStage(rate), self);
+-    g_samplePath.AfterStream(samples, count, 2, rate, volume);
++    g_samplePath.AfterStream(samples, count, 2, rate, volume, outputStartMs);
+     detail::RecordOutput(samples, count, rate);
+ }
+ 
+diff --git a/src/win/audio/audio_sharing.cpp b/src/win/audio/audio_sharing.cpp
+index 3c2f98b..ba2c236 100644
+--- a/src/win/audio/audio_sharing.cpp
++++ b/src/win/audio/audio_sharing.cpp
+@@ -87,7 +87,8 @@ void StartAudioSharing(audio::AudioEngine& engine, Journal& journal, std::functi
+                     engine.SubscribeFrames(kShareUser, [&engine, block](const audio::AnalysisFrame& frame) {
+                         AudioAnalysisResult analysis = engine.Analyze(kShareUser);
+                         std::lock_guard<std::mutex> writing(g_writeLock);
+-                        audio::WriteSharedFrame(*block, frame, analysis.tempo, analysis.bandFrequencies,
++                        audio::WriteSharedFrame(*block, analysis.frame ? *analysis.frame : frame,
++                                                analysis.tempo, analysis.bandFrequencies,
+                                                 SharedAudioNowMs());
+                     });
+                     journal.Write("Audio sharing: the interface asks for the analysis");
+diff --git a/src/win/cover_timing_probe.hpp b/src/win/cover_timing_probe.hpp
+new file mode 100644
+index 0000000..26c9bde
+--- /dev/null
++++ b/src/win/cover_timing_probe.hpp
+@@ -0,0 +1,59 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <windows.h>
++
++namespace ampify::win {
++
++inline constexpr wchar_t kCoverTimingProbeName[] = L"Local\\AmpifyCoverTimingProbe_v3";
++
++struct CoverTimingProbe {
++    std::atomic<std::int64_t> readerUntilMs{};
++    std::atomic<std::int64_t> stamp{};
++    std::atomic<std::int64_t> positionMs{};
++    std::atomic<float> pulse{};
++    std::atomic<float> gridPulse{};
++    std::atomic<float> liveWeight{};
++    std::atomic<float> x{};
++    std::atomic<float> y{};
++    std::atomic<float> angle{};
++    std::atomic<float> bassSwell{};
++};
++
++class CoverTimingWriter {
++public:
++    ~CoverTimingWriter() {
++        if (m_view) UnmapViewOfFile(m_view);
++        if (m_mapping) CloseHandle(m_mapping);
++    }
++    void Record(std::int64_t nowMs, std::int64_t positionMs, float pulse, float gridPulse, float liveWeight,
++                float x, float y, float angle, float bassSwell) {
++        if (!m_view && nowMs >= m_retryAt) {
++            m_retryAt = nowMs + 1000;
++            if (HANDLE mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, kCoverTimingProbeName)) {
++                m_view = static_cast<CoverTimingProbe*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(CoverTimingProbe)));
++                if (m_view) m_mapping = mapping;
++                else CloseHandle(mapping);
++            }
++        }
++        if (!m_view || m_view->readerUntilMs.load(std::memory_order_relaxed) <= nowMs) return;
++        LARGE_INTEGER stamp;
++        QueryPerformanceCounter(&stamp);
++        m_view->positionMs.store(positionMs, std::memory_order_relaxed);
++        m_view->pulse.store(pulse, std::memory_order_relaxed);
++        m_view->gridPulse.store(gridPulse, std::memory_order_relaxed);
++        m_view->liveWeight.store(liveWeight, std::memory_order_relaxed);
++        m_view->x.store(x, std::memory_order_relaxed);
++        m_view->y.store(y, std::memory_order_relaxed);
++        m_view->angle.store(angle, std::memory_order_relaxed);
++        m_view->bassSwell.store(bassSwell, std::memory_order_relaxed);
++        m_view->stamp.store(stamp.QuadPart, std::memory_order_release);
++    }
++private:
++    CoverTimingProbe* m_view = nullptr;
++    HANDLE m_mapping = nullptr;
++    std::int64_t m_retryAt = 0;
++};
++
++}  // namespace ampify::win
+diff --git a/src/win/player/player_bridge.cpp b/src/win/player/player_bridge.cpp
+index 83b2919..b3d031e 100644
+--- a/src/win/player/player_bridge.cpp
++++ b/src/win/player/player_bridge.cpp
+@@ -225,6 +225,7 @@ void PlayerBridge::PublishFeed(const PlayerSnapshot& snapshot) {
+     if (snapshot.track) {
+         now.title = snapshot.track->title;
+         now.album = snapshot.track->album;
++        now.catalogId = snapshot.track->catalogId;
+     }
+     now.playing = snapshot.playing;
+     now.positionMs = snapshot.positionMs;
+diff --git a/src/win/theme/audio_bars.cpp b/src/win/theme/audio_bars.cpp
+index 0e1070a..fee1128 100644
+--- a/src/win/theme/audio_bars.cpp
++++ b/src/win/theme/audio_bars.cpp
+@@ -12,6 +12,9 @@
+ #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
+ 
+ #include "../audio/audio_sharing.hpp"
++#include "../../core/theme/cover_beat.hpp"
++#include "../../core/player/now_playing.hpp"
++#include "../cover_timing_probe.hpp"
+ #include "../xaml/xaml_chrome.hpp"
+ 
+ namespace ampify::win {
+@@ -25,6 +28,9 @@ namespace shapes = xaml::Shapes;
+ using winrt::Windows::Foundation::Numerics::float4x4;
+ 
+ constexpr auto kFrame = std::chrono::milliseconds(33);
++constexpr auto kSmoothFrame = std::chrono::microseconds(1'000'000 / 65);
++constexpr auto kRenderJitter = std::chrono::microseconds(500);
++constexpr double kBeatPhaseLeadSeconds = 0.045;   // Offset measured against Windows loopback on the beat path.
+ constexpr float kLowest = 0.08f;  // a bar never vanishes: the set keeps its shape while the music pauses
+ constexpr float kStill = 0.3f;    // every bar, with Windows' animation effects turned off
+ constexpr double kGap = 1.5;      // on each side of a bar
+@@ -94,14 +100,131 @@ controls::Grid AudioBars::Make(const theme::BarsContent& content, const wchar_t*
+         }
+     }
+     m_sets.push_back(std::move(set));
++    StartTimer();
++    return grid;
++}
+ 
++void AudioBars::StartTimer() {
+     if (!m_timer.Wanted()) {
+         m_last = std::chrono::steady_clock::now();
+-        m_timer.Run(kFrame, [this, alive = std::weak_ptr<int>(m_alive)] {
+-            if (alive.lock()) Tick();
++        m_timer.Run(m_interval, [this, alive = std::weak_ptr<int>(m_alive)] {
++            if (alive.lock() && (!m_renderFrames ||
++                std::chrono::steady_clock::now() - m_last >= std::chrono::milliseconds(64))) Tick();
+         });
+     }
+-    return grid;
++}
++
++void AudioBars::FollowCover(const xaml::FrameworkElement& layer, const controls::Grid& panel,
++                            const controls::Border& artwork) {
++    auto& cover = m_covers.emplace_back(Cover{layer, panel, artwork});
++    cover.parallax = controls::Border();
++    cover.parallax.Opacity(0);
++    cover.parallax.Scale({1.22f, 1.22f, 1});
++    // Both layers use the same image brush, including when the cover changes.
++    cover.parallax.Background(artwork.Background());
++    panel.Children().InsertAt(0, cover.parallax);
++
++    cover.shimmer = controls::Border();
++    cover.shimmer.Opacity(0);
++    media::LinearGradientBrush shimmer;
++    shimmer.StartPoint({0, 0});
++    shimmer.EndPoint({1, 0});
++    media::GradientStop left;
++    left.Color({155, 255, 255, 255});
++    shimmer.GradientStops().Append(left);
++    for (double offset : {0.19, 0.81}) {
++        media::GradientStop clear;
++        clear.Offset(offset);
++        clear.Color({0, 0, 0, 0});
++        shimmer.GradientStops().Append(clear);
++    }
++    media::GradientStop right;
++    right.Offset(1);
++    right.Color({90, 255, 255, 255});
++    shimmer.GradientStops().Append(right);
++    cover.shimmer.Background(shimmer);
++    panel.Children().Append(cover.shimmer);
++    StartTimer();
++}
++
++static float4x4 CoverShear(float shear, float height) {
++    auto matrix = float4x4::identity();
++    matrix.m21 = shear;
++    matrix.m41 = -0.5f * height * shear;
++    return matrix;
++}
++
++void AudioBars::ShowCoverEffects(Cover& cover, const theme::CoverEffectPose& pose, double strength) {
++    const auto changeOpacity = [](const xaml::UIElement& element, float value, float& previous) {
++        if (value == previous || (value > 0 && std::abs(value - previous) < 0.008f)) return;
++        element.Opacity(value);
++        previous = value;
++    };
++    const float depth = std::clamp(static_cast<float>(pose.parallax * strength * 0.25), 0.0f, 0.08f);
++    if (std::abs(depth - cover.parallaxDepth) >= 0.008f || (depth == 0 && cover.parallaxDepth != 0)) {
++        cover.artwork.Opacity(1 - depth);
++        cover.parallax.Opacity(depth > 0 ? 1 : 0);
++        cover.parallaxDepth = depth;
++    }
++    if (depth > 0) {
++        const float shift = static_cast<float>(pose.parallaxX * 54 * strength);
++        if (std::abs(shift - cover.parallaxX) >= 0.5f) {
++            cover.parallax.Translation({shift, 0, 0});
++            cover.parallaxX = shift;
++        }
++    }
++    changeOpacity(cover.shimmer, std::min(0.35f, static_cast<float>(pose.shimmer * strength)), cover.shimmerOpacity);
++
++    const auto hideRipple = [&cover] {
++        if (cover.rippleOpacity != 0) {
++            for (const auto& clip : cover.rippleClips) clip.Opacity(0);
++            cover.rippleOpacity = 0;
++        }
++    };
++    const float ripple = std::min(0.30f, static_cast<float>(pose.ripple * strength));
++    if (ripple < 0.015f) {
++        hideRipple();
++        return;
++    }
++    const auto brush = cover.artwork.Background().try_as<media::ImageBrush>();
++    if (!brush || !brush.ImageSource()) {
++        hideRipple();
++        return;
++    }
++    if (!cover.rippleImage) {
++        cover.rippleImage = media::ImageBrush();
++        cover.rippleImage.Stretch(brush.Stretch());
++        for (size_t i = 0; i < cover.rippleClips.size(); ++i) {
++            controls::Border clip;
++            controls::Border picture;
++            clip.Clip(media::RectangleGeometry());
++            picture.Background(cover.rippleImage);
++            clip.Child(picture);
++            cover.panel.Children().Append(clip);
++            cover.rippleClips[i] = clip;
++            cover.ripplePictures[i] = picture;
++        }
++    }
++    if (cover.rippleImage.ImageSource() != brush.ImageSource()) cover.rippleImage.ImageSource(brush.ImageSource());
++    const bool resized = cover.rippleWidth != cover.width || cover.rippleHeight != cover.height;
++    const float edge = cover.width * 0.095f;
++    for (size_t i = 0; i < cover.rippleClips.size(); ++i) {
++        const auto& clip = cover.rippleClips[i];
++        const auto& picture = cover.ripplePictures[i];
++        if (resized) {
++            clip.Clip().as<media::RectangleGeometry>().Rect({i == 0 ? 0.0f : cover.width - edge, 0, edge, cover.height});
++            picture.CenterPoint({cover.width / 2, cover.height / 2, 0});
++        }
++        const float shift = static_cast<float>((0.5 + pose.ripplePhase) * 13 * ripple);
++        picture.Translation({cover.x + (i == 0 ? -shift : shift), cover.y, 0});
++        picture.Scale({cover.scale + 0.017f, cover.scale + 0.017f, 1});
++        picture.Rotation(cover.angle);
++        picture.TransformMatrix(CoverShear(cover.shear, cover.height));
++        clip.Opacity(ripple);
++    }
++    cover.rippleOpacity = ripple;
++    cover.rippleWidth = cover.width;
++    cover.rippleHeight = cover.height;
+ }
+ 
+ void AudioBars::SetBrush(const controls::Grid& bars, const media::Brush& brush) {
+@@ -115,7 +238,25 @@ void AudioBars::SetBrush(const controls::Grid& bars, const media::Brush& brush)
+ void AudioBars::Drop(const xaml::FrameworkElement& element) {
+     if (!element) return;
+     std::erase_if(m_sets, [&](const Set& set) { return set.grid == element; });
+-    if (m_sets.empty()) m_timer.Stop();
++    std::erase_if(m_covers, [&](const Cover& cover) { return cover.layer == element; });
++    if (m_covers.empty()) {
++        m_renderFrames.revoke();
++        m_lastCoverFrame = 0;
++        m_bassDb = -120.0f;
++        m_coverPulse = 0.0f;
++        m_secondsSinceKick = 1;
++        m_lastKickAtMs = 0;
++        m_scheduledKickAtMs = 0;
++        m_liveWeight = 0;
++        m_tempoDisagreementSeconds = 0;
++        m_audioMotion = {};
++        m_effectsMotion = {};
++        m_audioDelay.Clear();
++        m_audibleMotion = 0;
++        m_outputDelay = {};
++        m_outputDelayMs = theme::CoverOutputDelay::kFallbackDelayMs;
++    }
++    if (m_sets.empty() && m_covers.empty()) m_timer.Stop();
+ }
+ 
+ void AudioBars::SetThick(const xaml::FrameworkElement& element, bool thick) {
+@@ -137,21 +278,244 @@ void AudioBars::Tick() {
+     m_last = now;
+     // Only the bars on screen move, and only then is the analysis asked for: loaded, in a window that shows (not one
+     // hidden in the notification area or minimized).
+-    const auto onScreen = [](const Set& set) {
+-        if (!set.grid.IsLoaded()) return false;
+-        auto root = set.grid.XamlRoot();
++    const auto onScreen = [](const xaml::FrameworkElement& element) {
++        if (!element.IsLoaded()) return false;
++        auto root = element.XamlRoot();
+         return !root || root.IsHostVisible();
+     };
+-    if (std::none_of(m_sets.begin(), m_sets.end(), onScreen)) return;
++    const bool coversVisible = std::any_of(m_covers.begin(), m_covers.end(),
++                                          [&](const Cover& cover) { return onScreen(cover.artwork); });
++    if (!coversVisible && std::none_of(m_sets.begin(), m_sets.end(), [&](const Set& set) {
++            return onScreen(set.grid);
++        })) return;
+ 
+     const bool motion = MotionAllowed();
+-    std::optional<audio::AnalysisFrame> frame;
+-    audio::SharedAudio* block = motion ? SharedAudioBlock() : nullptr;  // standing still needs no analysis
++    const auto clockMs = SharedAudioNowMs();
++    const auto playing = coversVisible && motion ? CurrentNowPlaying() : NowPlaying{};
++    const auto beatState = coversVisible && motion ? theme::g_coverBeat.Read() : theme::CoverBeatState{};
++    const auto& tuning = beatState.settings;
++    const bool coverPlaying = playing.playing && tuning.strength > 0 &&
++        (tuning.beatPulses || tuning.instrumentMotion || beatState.grid.has_value());
++    const auto gridPulse = tuning.source == theme::CoverSyncSource::Live ? std::nullopt : beatState.grid;
++    const bool smoothCover = coverPlaying && !tuning.balanced;
++    if (!smoothCover) m_renderFrames.revoke();
++    else if (!m_renderFrames) {
++        try {
++            m_nextSmoothFrame = now;
++            m_renderFrames = media::CompositionTarget::Rendering(winrt::auto_revoke,
++                [this, alive = std::weak_ptr<int>(m_alive)](auto&&, auto&&) noexcept {
++                    if (!alive.lock()) return;
++                    if (!InterfacePresence().Seen()) {
++                        m_renderFrames.revoke();
++                        return;
++                    }
++                    const auto frameTime = std::chrono::steady_clock::now();
++                    if (frameTime + kRenderJitter < m_nextSmoothFrame) return;
++                    m_nextSmoothFrame += kSmoothFrame;
++                    if (m_nextSmoothFrame <= frameTime) m_nextSmoothFrame = frameTime + kSmoothFrame;
++                    try { Tick(); } catch (...) {}
++                });
++        } catch (...) {
++            // Some surfaces provide no rendering event. The dispatcher timer still updates them.
++        }
++    }
++    const auto interval = smoothCover ? (m_renderFrames ? std::chrono::milliseconds(66) : std::chrono::milliseconds(15)) :
++        (m_sets.empty() && !coverPlaying ? std::chrono::milliseconds(66) : kFrame);
++    if (interval != m_interval) {
++        m_interval = interval;
++        m_timer.Interval(interval);
++    }
++    const audio::AnalysisFrame* frame = nullptr;
++    audio::TempoEstimate liveTempo;
++    std::uint64_t frameNumber = 0;
++    std::int64_t frameAtMs = 0;
++    bool muted = false;
++    audio::SharedAudio* block = coverPlaying || (motion && !m_sets.empty()) ? SharedAudioBlock() : nullptr;
+     if (block) {
+-        int64_t nowMs = SharedAudioNowMs();
+-        audio::DemandShared(*block, nowMs);
+-        audio::SharedAudioReading reading;
+-        if (audio::ReadShared(*block, nowMs, reading)) frame = std::move(reading.frame);
++        audio::DemandShared(*block, clockMs);
++        auto& reading = m_audioReading;
++        if (audio::ReadShared(*block, clockMs, reading, false)) {
++            if (reading.frame) frame = &*reading.frame;
++            frameNumber = reading.frames;
++            frameAtMs = reading.frameAtMs;
++            liveTempo = reading.tempo;
++            muted = reading.volume && *reading.volume <= 0;
++        }
++    }
++    if (coversVisible) {
++        const auto position = playing.PositionAt(clockMs);
++        const auto progress = position - m_coverPositionMs;
++        if (playing.trackKey != m_coverTrack || progress < -120 || progress > elapsed * 2200 + 250) {
++            m_coverTrack = playing.trackKey;
++            m_lastCoverFrame = 0;
++            m_lastKickAtMs = 0;
++            m_scheduledKickAtMs = 0;
++            m_bassDb = -120.0f;
++            m_coverPulse = 0;
++            m_liveWeight = 0;
++            m_tempoDisagreementSeconds = 0;
++            m_audioMotion = {};
++            m_effectsMotion = {};
++            m_audioDelay.Clear();
++            m_audibleMotion = 0;
++            m_outputDelay = {};
++            m_outputDelayMs = theme::CoverOutputDelay::kFallbackDelayMs;
++        }
++        m_coverPositionMs = position;
++        m_secondsSinceKick += elapsed;
++        m_coverPulse *= static_cast<float>(std::exp(-elapsed / m_coverRelease));
++        if (!coverPlaying || !frame || frame->bandsDb.empty()) {
++            m_lastCoverFrame = 0;
++            m_scheduledKickAtMs = 0;
++            m_bassDb = -120.0f;
++        } else if (frameNumber != m_lastCoverFrame) {
++            m_outputDelayMs = m_outputDelay.Observe(frame->outputAtMs, frameAtMs, clockMs);
++            if (tuning.instrumentMotion) {
++                m_audioMotion.Observe(frame->bandsDb, audio::AudioAnalyzer::kFrameSeconds, tuning.voiceSmoothing);
++            }
++            const auto end = frame->bandsDb.begin() + std::min<size_t>(3, frame->bandsDb.size());
++            const float bass = *std::max_element(frame->bandsDb.begin(), end);
++            const float rise = bass - m_bassDb;
++            const double hitInterval = m_lastKickAtMs > 0 ? (frameAtMs - m_lastKickAtMs) / 1000.0 : 1.0;
++            if (frameNumber > m_lastCoverFrame && m_lastCoverFrame != 0 &&
++                hitInterval >= 0.23 && bass > -55 && rise >= 4) {
++                m_coverRelease = std::clamp(hitInterval * 0.33, 0.09, 0.24);
++                m_scheduledKickAtMs = (frame->outputAtMs > 0 ? frame->outputAtMs : clockMs + m_outputDelayMs)
++                    + std::lround(tuning.timingTrimMs);
++                m_scheduledKickStrength = std::clamp(rise / 15.0f, 0.35f, 1.0f);
++                m_lastKickAtMs = frameAtMs;
++            }
++            m_lastCoverFrame = frameNumber;
++            m_bassDb = bass;
++        }
++        if (m_scheduledKickAtMs > 0 && clockMs >= m_scheduledKickAtMs) {
++            m_secondsSinceKick = (clockMs - m_scheduledKickAtMs) / 1000.0;
++            m_coverPulse = m_scheduledKickStrength * static_cast<float>(std::exp(-m_secondsSinceKick / m_coverRelease));
++            m_scheduledKickAtMs = 0;
++            m_coverDirection = -m_coverDirection;
++        }
++        const bool liveAvailable = coverPlaying && frame && m_lastKickAtMs > 0 && m_secondsSinceKick < 1.25;
++        const bool disagrees = gridPulse &&
++            theme::CoverTempoDisagrees(gridPulse->bpm, liveTempo.bpm, liveTempo.confidence);
++        m_tempoDisagreementSeconds = disagrees ? std::min(2.0, m_tempoDisagreementSeconds + elapsed) : 0;
++        const bool needLive = !gridPulse ||
++            (tuning.source != theme::CoverSyncSource::Catalog && m_tempoDisagreementSeconds >= 1.2);
++        const bool reliablePhase = coverPlaying && frame && liveTempo.bpm > 0 && liveTempo.confidence >= 0.25 &&
++                                   liveTempo.phaseConfidence >= 0.28;
++        const bool locked = needLive && reliablePhase;
++        const bool preferLive = locked || (liveAvailable && needLive);
++        m_liveWeight += ((preferLive ? 1.0 : 0.0) - m_liveWeight) * (1 - std::exp(-elapsed / 0.18));
++
++        theme::CoverMotion live{m_coverPulse, m_coverPulse * m_coverDirection,
++                                      -m_coverPulse * 0.48, m_coverPulse * m_coverDirection * 0.66};
++        if (reliablePhase) {
++            const double period = 60.0 / liveTempo.bpm;
++            const double timeSinceAnalysis = liveTempo.outputAtMs > 0
++                ? (clockMs - liveTempo.outputAtMs) / 1000.0
++                : std::max(0.0, (clockMs - frameAtMs) / 1000.0) + kBeatPhaseLeadSeconds;
++            const double phase = std::remainder(timeSinceAnalysis - tuning.timingTrimMs / 1000.0 -
++                                                liveTempo.secondsUntilBeat, period);
++            if (locked) {
++                const double width = phase < 0 ? 0.040 : std::min(0.20, period * 0.4);
++                const double accent = std::abs(phase) < width
++                    ? 0.42 * (1 + std::cos(3.14159265 * phase / width)) : 0;
++                const auto gesture = gridPulse.value_or(theme::CoverMotion{});
++                live = {accent, gesture.x, gesture.y - accent * 0.17, gesture.angle};
++            }
++        }
++        const auto grid = gridPulse.value_or(theme::CoverMotion{});
++        if (tuning.instrumentMotion) m_audioMotion.Advance(elapsed, coverPlaying, tuning.voiceSmoothing);
++        else m_audioMotion = {};
++        const auto mix = [this](double from, double to) {
++            return static_cast<float>(from + (to - from) * m_liveWeight);
++        };
++        const bool freshAudio = coverPlaying && !muted && frame && clockMs - frameAtMs <= 140;
++        m_audibleMotion = theme::CoverAudibleMotion(m_audibleMotion,
++            freshAudio ? frame->rms : 0, freshAudio ? frame->peak : 0, elapsed);
++        theme::CoverAudioPose audioPose;
++        if (coverPlaying && !muted) {
++            const auto delay = m_outputDelayMs + std::lround(tuning.timingTrimMs);
++            audioPose = m_audioDelay.Update(clockMs, {m_audibleMotion, m_audioMotion.Drums(),
++                m_audioMotion.Bass(), m_audioMotion.Strum(), m_audioMotion.Sustain(),
++                m_audioMotion.BrightAttack(), m_audioMotion.Snare(), m_audioMotion.Density()}, delay);
++            // The decoder primes while the transport still reports the start of the song.
++            // Hold the pose through that initial silence, even if decoded samples are ready.
++            if (position <= 0) audioPose = {};
++        } else {
++            m_audioDelay.Clear();
++        }
++        const double amplitude = audioPose.audible * tuning.strength;
++        const double beat = mix(grid.pulse, live.pulse);
++        const auto effects = tuning.instrumentMotion ? tuning.effects : 0u;
++        const double bpm = needLive && liveTempo.bpm > 0 ? liveTempo.bpm : grid.bpm;
++        const auto effect = m_effectsMotion.Advance(audioPose, beat, bpm, elapsed, effects);
++        const float accent = tuning.beatPulses ? static_cast<float>(amplitude * beat) : 0;
++        const float bassSwell = static_cast<float>(amplitude * audioPose.bass) * 0.036f;
++        const double strum = audioPose.strum * (tuning.customEffects ? 0.62 : 0.86);
++        const double lift = tuning.customEffects ? 0 : audioPose.drums * 0.51 - audioPose.sustain * 0.48;
++        const double x = std::clamp(amplitude * (mix(grid.x, live.x) + strum + effect.x) *
++                                    effect.width, -1.0, 1.0);
++        const double y = std::clamp(amplitude * (mix(grid.y, live.y) + lift + effect.y) * effect.width, -1.0, 1.0);
++        const double angle = std::clamp(amplitude * (mix(grid.angle, live.angle) + audioPose.strum *
++                                        (tuning.customEffects ? 0.4 : 0.52) +
++                                        effect.tilt) * effect.width, -1.0, 1.0);
++        if (coverPlaying) {
++            static auto* const timing = new CoverTimingWriter();
++            timing->Record(clockMs, position, accent, static_cast<float>(grid.pulse), static_cast<float>(m_liveWeight),
++                           static_cast<float>(x), static_cast<float>(y), static_cast<float>(angle), bassSwell);
++        }
++        for (auto& layer : m_covers) {
++            const auto& cover = layer.artwork;
++            if (!onScreen(cover)) continue;
++            const float width = static_cast<float>(cover.ActualWidth());
++            const float height = static_cast<float>(cover.ActualHeight());
++            if (width < 1 || height < 1) continue;
++            const bool resized = width != layer.width || height != layer.height;
++            if (resized) {
++                cover.CenterPoint({width / 2, height / 2, 0.0f});
++                layer.parallax.CenterPoint({width / 2, height / 2, 0.0f});
++                layer.width = width;
++                layer.height = height;
++            }
++            const float maxX = std::min(width * 0.032f, 62.0f);
++            const float maxY = std::min(height * 0.038f, 36.0f);
++            constexpr float tiltSine = 0.035f;  // sin(2 degrees)
++            constexpr float maxShear = 0.032f;  // about 1.8 degrees
++            const float shear = motion ? std::clamp(static_cast<float>(amplitude * effect.shear), -1.0f, 1.0f) *
++                                            maxShear : 0;
++            const float shearPadding = (effects & theme::CoverStrumShear) ? height * maxShear : 0;
++            const float paddedWidth = width + 2 * maxX + 18 + shearPadding;
++            const float paddedHeight = height + 2 * maxY + 18;
++            const float overscan = std::max({1.10f, (paddedWidth + tiltSine * paddedHeight) / width,
++                                                   (paddedHeight + tiltSine * paddedWidth) / height});
++            const float scale = motion ? overscan + accent * 0.048f + bassSwell : 1.10f;
++            const float dx = motion ? static_cast<float>(x * maxX) : 0;
++            const float dy = motion ? static_cast<float>(y * maxY) : 0;
++            const float degrees = motion ? static_cast<float>(angle * 2.0) : 0;
++            constexpr float scaleThreshold = 0.00015f;
++            if (std::abs(scale - layer.scale) >= scaleThreshold || (!coverPlaying && scale != layer.scale)) {
++                cover.Scale({scale, scale, 1.0f});
++                layer.scale = scale;
++            }
++            if (std::abs(dx - layer.x) >= 0.25f || std::abs(dy - layer.y) >= 0.25f ||
++                (!coverPlaying && (dx != layer.x || dy != layer.y))) {
++                cover.Translation({dx, dy, 0});
++                layer.x = dx;
++                layer.y = dy;
++            }
++            if (std::abs(degrees - layer.angle) >= 0.025f || (!coverPlaying && degrees != layer.angle)) {
++                cover.Rotation(degrees);
++                layer.angle = degrees;
++            }
++            if (std::abs(shear - layer.shear) >= 0.0005f || (shear == 0 && layer.shear != 0) ||
++                (resized && shear != 0)) {
++                cover.TransformMatrix(CoverShear(shear, height));
++                layer.shear = shear;
++            }
++            if (effects || layer.parallaxDepth || layer.shimmerOpacity || layer.rippleOpacity) {
++                ShowCoverEffects(layer, effect, amplitude);
++            }
++        }
+     }
+     for (Set& set : m_sets) {
+         if (!set.grid.IsLoaded()) continue;
+diff --git a/src/win/theme/audio_bars.hpp b/src/win/theme/audio_bars.hpp
+index 5aeab61..84adb89 100644
+--- a/src/win/theme/audio_bars.hpp
++++ b/src/win/theme/audio_bars.hpp
+@@ -8,7 +8,9 @@
+ #if defined(AMPIFY_WITH_XAML)
+ 
+ #include <chrono>
++#include <cstdint>
+ #include <memory>
++#include <string>
+ #include <vector>
+ 
+ #include <winrt/Windows.Foundation.h>
+@@ -21,6 +23,8 @@
+ 
+ #include "../../core/audio/bar_meter.hpp"
+ #include "../../core/audio/bar_shapes.hpp"
++#include "../../core/audio/audio_share.hpp"
++#include "../../core/theme/cover_audio_motion.hpp"
+ #include "../../core/theme/tree.hpp"
+ #include "../player/presence_watch.hpp"
+ 
+@@ -43,8 +47,12 @@ public:
+     void Drop(const winrt::Microsoft::UI::Xaml::FrameworkElement& element);
+     // The set's side bars turn thin or thick in place, their width easing over a few frames (a setting switched).
+     void SetThick(const winrt::Microsoft::UI::Xaml::FrameworkElement& element, bool thick);
++    void FollowCover(const winrt::Microsoft::UI::Xaml::FrameworkElement& layer,
++                     const winrt::Microsoft::UI::Xaml::Controls::Grid& panel,
++                     const winrt::Microsoft::UI::Xaml::Controls::Border& artwork);
+ 
+ private:
++    void StartTimer();
+     struct Set {
+         winrt::Microsoft::UI::Xaml::Controls::Grid grid{nullptr};
+         theme::BarShape shape = theme::BarShape::Bars;
+@@ -65,11 +73,49 @@ private:
+     static void ShowLine(Set& set, float width, float height);
+ 
+     std::vector<Set> m_sets;
++    struct Cover {
++        winrt::Microsoft::UI::Xaml::FrameworkElement layer;
++        winrt::Microsoft::UI::Xaml::Controls::Grid panel;
++        winrt::Microsoft::UI::Xaml::Controls::Border artwork;
++        winrt::Microsoft::UI::Xaml::Controls::Border parallax{nullptr}, shimmer{nullptr};
++        winrt::Microsoft::UI::Xaml::Media::ImageBrush rippleImage{nullptr};
++        std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 2> rippleClips{nullptr, nullptr};
++        std::array<winrt::Microsoft::UI::Xaml::Controls::Border, 2> ripplePictures{nullptr, nullptr};
++        float width = 0, height = 0;
++        float scale = 0, x = 0, y = 0, angle = 0, shear = 0;
++        float parallaxDepth = 0, shimmerOpacity = 0, rippleOpacity = 0, parallaxX = 0;
++        float rippleWidth = 0, rippleHeight = 0;
++    };
++    static void ShowCoverEffects(Cover& layer, const theme::CoverEffectPose& pose, double strength);
++    std::vector<Cover> m_covers;
++    std::uint64_t m_lastCoverFrame = 0;
++    std::string m_coverTrack;
++    std::int64_t m_lastKickAtMs = 0;
++    std::int64_t m_scheduledKickAtMs = 0;
++    float m_scheduledKickStrength = 0;
++    std::int64_t m_coverPositionMs = 0;
++    double m_secondsSinceKick = 1;
++    float m_bassDb = -120.0f;
++    float m_coverPulse = 0.0f;
++    double m_coverRelease = 0.16;
++    double m_liveWeight = 0.0;
++    double m_tempoDisagreementSeconds = 0.0;
++    theme::CoverAudioMotion m_audioMotion;
++    theme::CoverEffectsMotion m_effectsMotion;
++    theme::CoverAudioDelay m_audioDelay;
++    audio::SharedAudioReading m_audioReading;
++    double m_audibleMotion = 0.0;
++    theme::CoverOutputDelay m_outputDelay;
++    std::int64_t m_outputDelayMs = theme::CoverOutputDelay::kFallbackDelayMs;
++    float m_coverDirection = 1.0f;
+     // The timer's handler holds a weak pointer to this: once the owner is destroyed (maybe off the interface thread,
+     // when the timer cannot be stopped), a tick does nothing.
+     std::shared_ptr<int> m_alive = std::make_shared<int>(0);
+     SeenTimer m_timer;  // a frame of the bars, while some show and the window is seen
++    winrt::Microsoft::UI::Xaml::Media::CompositionTarget::Rendering_revoker m_renderFrames;
++    std::chrono::milliseconds m_interval{33};
+     std::chrono::steady_clock::time_point m_last{};
++    std::chrono::steady_clock::time_point m_nextSmoothFrame{};
+     winrt::Windows::UI::ViewManagement::UISettings m_settings{nullptr};
+ };
+ 
+diff --git a/src/win/xaml/xaml_decor.cpp b/src/win/xaml/xaml_decor.cpp
+index b96f653..f05f50e 100644
+--- a/src/win/xaml/xaml_decor.cpp
++++ b/src/win/xaml/xaml_decor.cpp
+@@ -3,6 +3,8 @@
+ #if defined(AMPIFY_WITH_XAML)
+ 
+ #include "xaml_backend.hpp"
++#include "../theme/glass_brush.hpp"
++#include "../../core/theme/glass.hpp"
+ 
+ #include <cctype>
+ #include <chrono>
+@@ -148,6 +150,26 @@ theme::DecorChange XamlTreeBackend::PlaceDecor(theme::NodeId id, theme::PseudoEl
+     const wchar_t* name = slot == theme::PseudoElement::Before ? L"AmpifyDecorBefore" : L"AmpifyDecorAfter";
+     if (std::optional<theme::BarsContent> bars = theme::ReadBarsContent(decor.image)) {
+         image = m_bars.Make(*bars, name);
++    } else if (decor.image == theme::kBeatArtworkContent) {
++        auto artwork = ArtworkDecor("artwork:|UniformToFill", L"AmpifyBeatCover");
++        if (!artwork) return theme::DecorChange::Refused;
++        controls::Border canvas;
++        canvas.Name(name);
++        controls::Grid layer;
++        layer.Children().Append(artwork);
++        m_artworkLayers.back().owner = canvas;
++        // Keep tint composited with the artwork. A backdrop above it would re-blur
++        // the entire window on each transform.
++        controls::Border tint;
++        tint.Background(media::SolidColorBrush({32, 22, 22, 22}));
++        layer.Children().Append(tint);
++        controls::Border filterTarget;
++        filterTarget.Child(layer);
++        controls::Grid filterHost;
++        filterHost.Children().Append(filterTarget);
++        canvas.Child(filterHost);
++        image = canvas;
++        m_bars.FollowCover(canvas, layer, artwork);
+     } else if (decor.image.starts_with(theme::kArtworkImage)) {
+         // The song's artwork, painted by a brush FollowArtwork keeps up to date: a Border, so it moves and turns.
+         image = ArtworkDecor(decor.image, name);
+@@ -163,7 +185,6 @@ theme::DecorChange XamlTreeBackend::PlaceDecor(theme::NodeId id, theme::PseudoEl
+     image.IsHitTestVisible(false);
+     auto imageId = reinterpret_cast<std::uint64_t>(winrt::get_abi(image.as<xaml::DependencyObject>()));
+     m_decors[key] = DecorImage{winrt::make_weak(panel), image, imageId, decor};
+-    WriteDecor(imageId, panel, decor);
+     std::uint32_t index = 0;
+     if (old && children.IndexOf(old, index)) {
+         children.SetAt(index, image);
+@@ -173,6 +194,7 @@ theme::DecorChange XamlTreeBackend::PlaceDecor(theme::NodeId id, theme::PseudoEl
+         children.Append(image);
+     }
+     m_bars.Drop(old);
++    WriteDecor(imageId, panel, decor);
+     // In the tree first: the compositor animates an element that has its visual.
+     for (const auto& [property, value] : decor.properties) {
+         if (property == "Animation") WriteRaw(imageId, property, value);
+@@ -192,12 +214,21 @@ void XamlTreeBackend::WriteDecor(theme::NodeId imageId, const controls::Panel& p
+     for (const auto& [property, value] : decor.properties) {
+         row = row || property == "Grid.Row" || property == "Grid.RowSpan";
+         column = column || property == "Grid.Column" || property == "Grid.ColumnSpan";
+-        if (property != "Animation" && property != "Foreground" && property != "Transition") {
++        if (property != "Animation" && property != "Foreground" && property != "Transition" && property != "Blur") {
+             WriteRaw(imageId, property, value);
+         }
+     }
+     xaml::FrameworkElement element{nullptr};
+     if (xaml::DependencyObject object = Resolve(imageId)) element = object.try_as<xaml::FrameworkElement>();
++    if (decor.image == theme::kBeatArtworkContent && element) {
++        auto canvas = element.as<controls::Border>();
++        auto host = canvas.Child().as<controls::Grid>();
++        auto target = host.Children().GetAt(0);
++        auto filter = std::find_if(decor.properties.begin(), decor.properties.end(),
++                                   [](const auto& entry) { return entry.first == "Blur"; });
++        const std::string value = filter != decor.properties.end() ? filter->second.text : "0";
++        if (m_blur.Read(imageId) != value) m_blur.Write(imageId, target, value, 0);
++    }
+     // `color` paints the bars of bars(n); an image has no colour of its own.
+     auto bars = decor.image.starts_with(theme::kBarsContent) && element ? element.try_as<controls::Grid>() : nullptr;
+     for (const auto& [property, value] : decor.properties) {
+diff --git a/tests/audio/audio_tests.cpp b/tests/audio/audio_tests.cpp
+index 4cc5cc3..c5586f6 100644
+--- a/tests/audio/audio_tests.cpp
++++ b/tests/audio/audio_tests.cpp
+@@ -13,6 +13,8 @@
+ #include <thread>
+ #include <vector>
+ 
++#include "../../src/core/theme/cover_audio_motion.hpp"
++#include "../../src/core/theme/cover_beat.hpp"
+ #include "../../src/core/audio/analysis.hpp"
+ #include "../../src/core/audio/audio_engine.hpp"
+ #include "../../src/core/audio/audio_share.hpp"
+@@ -40,6 +42,16 @@ constexpr double kPi = std::numbers::pi;
+ using ampify::test::Clicks;
+ using ampify::test::Sine;
+ 
++TEST_CASE(CoverTempo_UsesConfidentLocalChangesWithoutMistakingHalfTimeForAChange) {
++    using ampify::theme::CoverTempoDisagrees;
++    CHECK(CoverTempoDisagrees(105, 143, 0.75));
++    CHECK(CoverTempoDisagrees(143, 105, 0.75));
++    CHECK(!CoverTempoDisagrees(105, 143, 0.1));
++    CHECK(!CoverTempoDisagrees(105, 108, 0.75));
++    CHECK(!CoverTempoDisagrees(105, 205, 0.75));
++    CHECK(!CoverTempoDisagrees(105, 53, 0.75));
++}
++
+ void FeedInBlocks(AudioAnalyzer& analyzer, const std::vector<float>& samples, int channels, double rate,
+                   size_t block = 480) {
+     size_t frames = samples.size() / static_cast<size_t>(channels);
+@@ -140,6 +152,139 @@ TEST_CASE(Analysis_OtherTempos) {
+     }
+ }
+ 
++TEST_CASE(Analysis_BeatPhaseFollowsTheEnvelopeBetweenTempoUpdates) {
++    ampify::audio::TempoEstimator tracker;
++    for (int i = 0; i < 801; ++i) tracker.Push(i % 50 == 0 ? 1.0f : 0.0f);
++    const auto initial = tracker.Current();
++    CHECK_NEAR(initial.bpm, 120.0, 1.0);
++    CHECK(initial.phaseConfidence > 0.28);
++    for (int i = 0; i < 15; ++i) tracker.Push(0.0f);
++    const auto later = tracker.Current();
++    CHECK_NEAR(later.secondsUntilBeat, 0.35, 0.045);
++}
++
++TEST_CASE(Analysis_BeatPhaseIgnoresOccasionalLouderOffbeats) {
++    ampify::audio::TempoEstimator tracker;
++    for (int i = 0; i < 801; ++i) {
++        const float hit = i % 50 == 0 ? 1.0f : (i % 150 == 25 ? 4.0f : 0.0f);
++        tracker.Push(i % 50 == 0 ? 1.0f : hit * 0.15f, hit);
++    }
++    const auto estimate = tracker.Current();
++    CHECK_NEAR(estimate.bpm, 120.0, 1.5);
++    CHECK(std::min(estimate.secondsUntilBeat, 0.5 - estimate.secondsUntilBeat) < 0.045);
++}
++
++TEST_CASE(Analysis_BeatPhaseMarksEquallyStrongCompetingAttacksUncertain) {
++    ampify::audio::TempoEstimator tracker;
++    for (int i = 0; i < 801; ++i) tracker.Push(i % 50 == 0 ? 1.0f : 0.0f, i % 25 == 0 ? 1.0f : 0.0f);
++    CHECK_NEAR(tracker.Current().bpm, 120.0, 1.5);
++    CHECK(tracker.Current().phaseConfidence < 0.28);
++}
++
++TEST_CASE(CoverAudioMotion_SeparatesAttacksFromSustainedActivity) {
++    ampify::theme::CoverAudioMotion motion;
++    std::array<float, 16> bands;
++    bands.fill(-90.0f);
++    motion.Observe(bands, 0.05);
++    std::fill_n(bands.begin(), 4, -22.0f);
++    motion.Observe(bands, 0.05);
++    motion.Advance(0.05, true);
++    CHECK(motion.Drums() > 0.6);
++    CHECK(motion.Bass() > 0.15);
++    CHECK_NEAR(motion.Strum(), 0, 0.001);
++    motion.Advance(0.5, false);
++    CHECK(motion.Drums() < 0.03);
++
++    bands.fill(-90.0f);
++    std::fill(bands.begin() + 5, bands.begin() + 12, -22.0f);
++    for (int i = 0; i < 20; ++i) {
++        motion.Observe(bands, 0.05);
++        motion.Advance(0.05, true);
++    }
++    CHECK(motion.Sustain() > 0.7);
++    CHECK_NEAR(motion.Drums(), 0, 0.001);
++    CHECK_NEAR(motion.Strum(), 0, 0.001);
++}
++
++TEST_CASE(CoverAudioMotion_GatesSilenceAndKeepsQuietAttacks) {
++    using ampify::theme::CoverAudibleMotion;
++    CHECK_NEAR(CoverAudibleMotion(0, 0.0002f, 0.0005f, 0.05), 0, 0.001);
++    CHECK(CoverAudibleMotion(0, 0.001f, 0.012f, 0.05) > 0.7);
++    CHECK_NEAR(CoverAudibleMotion(1, 0, 0, 0.14), 0, 0.001);
++}
++
++TEST_CASE(CoverEffects_SeparateCuesAndSettleInSilence) {
++    using namespace ampify::theme;
++    CoverEffectsMotion motion;
++    CoverAudioPose cue;
++    cue.audible = 1;
++    cue.bass = 0.8;
++    cue.bright = 0.7;
++    cue.sustain = 0.6;
++    cue.density = 0.8;
++    cue.strum = -0.35;
++    auto pose = motion.Advance(cue, 1, 120, 0.016, AllCoverEffects);
++    CHECK(pose.y > 0);
++    CHECK(pose.parallax > 0.2);
++    CHECK(pose.shimmer > 0.2);
++    CHECK(pose.width > 1);
++    CHECK(pose.shear < -0.5);
++    pose = motion.Advance(cue, 0, 120, 0.09, AllCoverEffects);
++    CHECK(pose.ripple > 0.1);
++    pose = motion.Advance(cue, 0, 120, 0.4, AllCoverEffects);
++    CHECK_NEAR(pose.ripple, 0, 0.001);
++    pose = motion.Advance(cue, 0, 120, 0.02, CoverDrift);
++    CHECK(pose.x > 0);
++    CHECK_NEAR(pose.shimmer, 0, 0.001);
++    CHECK_NEAR(pose.parallax, 0, 0.001);
++    CHECK_NEAR(pose.shear, 0, 0.001);
++    pose = motion.Advance({}, 1, 120, 0.016, AllCoverEffects);
++    CHECK_NEAR(pose.x, 0, 0.001);
++    CHECK_NEAR(pose.y, 0, 0.001);
++    CHECK_NEAR(pose.ripple, 0, 0.001);
++}
++
++TEST_CASE(CoverAudioMotion_QueuesDecodedSoundUntilOutput) {
++    ampify::theme::CoverAudioDelay delay;
++    CHECK_NEAR(delay.Update(100, {1}).audible, 0, 0.001);
++    CHECK_NEAR(delay.Update(224, {}).audible, 0, 0.001);
++    CHECK_NEAR(delay.Update(225, {}).audible, 1, 0.001);
++    CHECK_NEAR(delay.Update(349, {}).audible, 0, 0.001);
++    delay.Clear();
++    CHECK_NEAR(delay.Update(500, {1}).audible, 0, 0.001);
++}
++
++TEST_CASE(CoverAudioMotion_AdaptsDelayToOutputTime) {
++    ampify::theme::CoverAudioDelay delay;
++    CHECK_NEAR(delay.Update(100, {0.7}, 60).audible, 0, 0.001);
++    CHECK_NEAR(delay.Update(155, {}, 60).audible, 0, 0.001);
++    CHECK_NEAR(delay.Update(160, {}, 60).audible, 0.7, 0.001);
++    CHECK_NEAR(delay.Update(165, {0.4}, 0).audible, 0.4, 0.001);
++}
++
++TEST_CASE(CoverAudioMotion_IgnoresOneLatencySpikeAndTracksSustainedChanges) {
++    ampify::theme::CoverOutputDelay estimator;
++    CHECK(estimator.Observe(1060, 1000, 1005) == 55);
++    CHECK(estimator.Observe(1300, 1050, 1055) == 55);
++    CHECK(estimator.Observe(1160, 1100, 1105) == 55);
++    CHECK(estimator.Observe(1280, 1150, 1155) == 125);
++    CHECK(estimator.Observe(1330, 1200, 1205) == 125);
++    CHECK(estimator.Observe(0, 1250, 1255) == 125);
++    CHECK(estimator.Observe(1310, 1300, 1302) == 8);
++}
++
++TEST_CASE(Analysis_PresentationTimeCentresFrameWithinRenderBuffer) {
++    AudioAnalyzer analyzer;
++    const std::vector<float> buffers(2400, 0.1f);
++    analyzer.Feed(buffers.data(), 1000, 1, 48000, 1.0f, 1000);
++    analyzer.Feed(buffers.data(), 1400, 1, 48000, 1.0f, 1021);
++    CHECK(analyzer.Latest().outputAtMs == 1025);
++    CHECK(analyzer.Tempo().outputAtMs == 1050);
++    analyzer.Feed(buffers.data(), buffers.size(), 1, 48000);
++    CHECK(analyzer.Latest().outputAtMs == 0);
++    CHECK(analyzer.Tempo().outputAtMs == 0);
++}
++
+ TEST_CASE(Analysis_TempoUnknownOnSilenceAndShortInput) {
+     AudioAnalyzer analyzer;
+     std::vector<float> silence(48000 * 2 * 5, 0.0f);
+@@ -520,6 +665,7 @@ TEST_CASE(AudioShare_AFrameWrittenIsReadWhileFresh) {
+     CHECK(ampify::audio::ReadShared(block, 1100, reading));
+     CHECK(reading.frame.has_value());
+     CHECK(reading.frames == 1);
++    CHECK(reading.frameAtMs == 1000);
+     CHECK(reading.frame && reading.frame->bandsDb.size() == 3);
+     CHECK(reading.frame && reading.frame->bandsDb[1] == -20.0f);
+     CHECK_NEAR(reading.tempo.bpm, 120.0, 1e-9);
+@@ -531,6 +677,7 @@ TEST_CASE(AudioShare_AFrameWrittenIsReadWhileFresh) {
+     CHECK(ampify::audio::ReadShared(block, 1400, reading));
+     CHECK(!reading.frame.has_value());
+     CHECK(reading.frames == 1);
++    CHECK(reading.frameAtMs == 0);
+     CHECK(reading.bandFrequencies.size() == 3);  // the engine's band layout stays known
+ }
+ 
+diff --git a/tests/extensions/api_module_tests.cpp b/tests/extensions/api_module_tests.cpp
+index 2262707..18a31db 100644
+--- a/tests/extensions/api_module_tests.cpp
++++ b/tests/extensions/api_module_tests.cpp
+@@ -98,7 +98,7 @@ const Expected kMembers[] = {
+     {"uri", "object!{parse:f1=parse,build:f3=build,isSong:f1=isSong,isAlbum:f1=isAlbum,isPlaylist:f1=isPlaylist,"
+             "isArtist:f1=isArtist,isStation:f1=isStation}"},  // the predicates added in kitApi 1.x
+     {"color", "object!{extract:f3=extract,fromArtwork:f1=fromArtwork,playing:f0=playing}"},
+-    {"music", "object!{analysis:f1=analysis,mood:f2=mood}"},
++    {"music", "object!{coverBeatLevel:f1=coverBeatLevel,coverBeatClock:f0=coverBeatClock,coverMotionSettings:f0=coverMotionSettings,analysis:f1=analysis,mood:f2=mood}"},
+     {"fonts", "object!{roles:f0=roles,style:f1=style}"},
+     // setLabel, setActive, setDisabled, playbar.mark, readout and onHover, panel.onClose, the removes, popup.show and
+     // close, title.get and reset, miniPlayer, animatedCover added in kitApi 1.x, compatible additions
+diff --git a/tests/theme/theme_tests.cpp b/tests/theme/theme_tests.cpp
+index 5d96d31..debc5d2 100644
+--- a/tests/theme/theme_tests.cpp
++++ b/tests/theme/theme_tests.cpp
+@@ -6346,7 +6346,8 @@ TEST_CASE(Properties_LayoutTransformsShadowsAndFonts) {
+     CHECK(Converted("filter", "blur(2.5)", palette, files) == "2.5");
+     CHECK(Converted("filter", "none", palette, files) == "0");
+     CHECK(Converted("filter", "blur(0)", palette, files) == "0");
+-    CHECK(Converted("filter", "blur(40px)", palette, files).find("0 to 20") != std::string::npos);
++    CHECK(Converted("filter", "blur(35px)", palette, files) == "35");
++    CHECK(Converted("filter", "blur(40px)", palette, files).find("0 to 35") != std::string::npos);
+     // edges(): only towards the top and bottom, over that share of the height each, or top then bottom.
+     CHECK(Converted("filter", "blur(10px) edges(30%)", palette, files) == "10,0.3,0.3");
+     CHECK(Converted("filter", "Blur(8PX)  Edges( 50% )", palette, files) == "8,0.5,0.5");

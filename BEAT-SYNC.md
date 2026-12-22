@@ -21,6 +21,31 @@ Ampify 1.8.7 already supports a native pulse with a configurable release and alt
 
 A native port could expose timestamped live beat phase and confidence, allow a theme to drive one transform for the background artwork, and support cover-only blur and live settings changes. The patch is a reference for these behaviors. Its shared audio layout and timing probe are prototype implementation details. The [upstream issue](https://github.com/Shirowwww/ampify/issues/39) hosts the integration discussion.
 
+## Renderer patch walkthrough
+
+### What breaks on the stock engine
+
+The stylesheet first declares a regular artwork layer and then requests the prototype's `beat-artwork` layer. Stock Ampify keeps the regular artwork because it does not recognize the prototype content type. The theme script also checks whether the custom motion API exists before invoking it. Users therefore still get the cover, layout, and panel glass. The missing pieces are the specific pose-driven animation and the filter for that background layer. Adding the stock `on-beat` animation to a normal cover can give it a pulse, but it does not consume the prototype's continuously evaluated pose.
+
+### From audio samples to the artwork
+
+| Stage | Where to look in the patch | Why this change exists |
+| --- | --- | --- |
+| Live beat estimation | `src/core/audio/analysis.*`, `audio_engine.*`, `sample_path.*` | Carry low-band and wider-band onset evidence into the tempo estimator. Publish tempo, estimated phase, and confidence so a transient can be distinguished from a sustained rhythmic pattern. Ampify's native bass-hit path remains in the port. |
+| Time and audio transport | `src/win/audio/audio_hooks.cpp`, `src/core/audio/audio_share.*`, `src/win/audio/audio_sharing.cpp` | Pass the estimated output time of the analysis frame to the process drawing the window so it can account for the age of the frame. The prototype changes the shared-memory layout and increments its version to 11. Both processes must load the same patched build. The cover reader can skip copying frequency data it does not use. |
+| Playback clock and script bridge | `src/win/player/player_bridge.cpp`, `src/core/natives/music.cpp`, `src/core/prelude/music.cpp`, and the [theme script](hazy-glass-native/main.js) | The theme reads a compact clock with catalog ID, position in milliseconds, and a moving flag. It looks up the current beat and bar, adjusts for output offset, and sends a pulse value, horizontal and vertical motion, rotation, and BPM. The renderer validates those values. Clearing the pose with `null` gives control back to live analysis. |
+| Combining timing sources | `src/core/theme/cover_beat.hpp`, `src/win/theme/audio_bars.*` | A catalog pose expires after 150 ms if the script stops publishing it. In Automatic mode, the renderer compares catalog and live tempo when evidence is available and blends toward the live path after sustained disagreement. A missing catalog grid can use a live phase estimate or a bass attack. Catalog mode prefers its grid when available. Live mode ignores the grid. |
+| Motion and optional effects | `src/core/theme/cover_audio_motion.hpp`, `src/win/theme/audio_bars.*` | Use the pose for one cover transform. The optional effects use smoothed spectral envelopes for recoil, drift, parallax, shimmer, section changes, ripple-like motion, and strum shear. Keeping these effects optional preserves the original single-layer look at the tested defaults. |
+| Artwork layer and blur | `src/core/theme/properties*.cpp`, `replay.cpp`, `tree.hpp`, `src/win/xaml/xaml_decor.cpp` | Recognize and create the decorative artwork layer behind the interface. Apply the filter inside its own wrapper so the controls stay sharp and the layer keeps its opacity. Extend the filter parser to accept 35 px. A blur of zero leaves the original sharp image. Turning off motion sets motion strength to zero while the artwork layer remains mounted. Panel blur is a separate stock backdrop effect. |
+| Live settings | `src/kernel/kernel.cpp` and the [theme script](hazy-glass-native/main.js) | The theme stylesheet and motion script read settings through different paths. Refresh the engine's cached settings when the kit watcher sees changes. The script checks that cache every 500 ms and only sends changed values to the renderer, independently of the beat and render clocks. |
+| Diagnostics and tests | `src/win/cover_timing_probe.hpp`, `tests/audio/audio_tests.cpp`, `tests/extensions/api_module_tests.cpp`, `tests/theme/theme_tests.cpp` | The optional timing probe exposes visual poses for local measurement. Engine tests cover beat estimation and the filter limit. The [theme tests](tests/beat-sync.test.cjs) cover seek and pause behavior, change of tempo, timing trim, extra effects, and live setting changes. |
+
+### Build and rollback details
+
+Apply the patch to the exact Ampify commit in the [build guide](README.md#build-the-windows-prototype). The patch is a source diff, and the release ZIP contains the theme only. Keep a backup of the stock DLL and close Apple Music and its library agent before swapping the renderer. After starting Ampify, the log should report `Decor: Grid::before = beat-artwork`. If the log says it is ignored, the stock renderer is still in use. Restore the backed-up DLL to return to stock behavior. An Ampify update can replace the patched DLL. Port the source changes to the new version before building against it.
+
+For upstream integration, the first piece to review is the contract between the live clock, catalog pose, and artwork layer. A supported native implementation can expose equivalent timing and motion capabilities without adopting the prototype's shared-memory format, local timing probe, or script polling implementation.
+
 ## Verification
 
 1. Play **Take Me Out** by Franz Ferdinand at about **1:06** with the [showcase settings](README.md#settings-and-native-support). Compare the movement during the groove, then pause, seek and resume.

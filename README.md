@@ -59,7 +59,7 @@ The GIFs illustrate the recorded motion on sample artwork. The real theme moves 
 
 The prototype settings include motion strength, beat pulses, smoothing for sustained sounds, live or catalog timing, timing trim, smooth or balanced rendering, and a group of optional effects. The extra effects are off by default.
 
-See [Beat Sync internals and upstream integration](BEAT-SYNC.md) for the timing path, performance choices, and verification checklist. The showcase GIFs were recorded with the 1.8.6 prototype. The 1.8.7 port was separately checked in live playback.
+See [Renderer patch walkthrough and upstream integration](BEAT-SYNC.md#renderer-patch-walkthrough) for the timing path, performance choices, and verification checklist. The showcase GIFs were recorded with the 1.8.6 prototype. The 1.8.7 port was separately checked in live playback.
 
 ## Credits
 

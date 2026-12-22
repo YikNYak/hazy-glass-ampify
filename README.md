@@ -54,7 +54,9 @@ To reproduce the **Take Me Out** showcase setup, use these values in the theme s
 | Timing trim | 0 ms |
 | Animation frame rate | Smooth |
 
-Use the theme's **Green** scheme for the same starting palette. The current track's artwork still determines much of the background color. The GIFs illustrate the recorded motion on sample artwork. The real theme moves the album cover behind the glass panels.
+Use the theme's **Green** scheme for the same starting palette. In Ampify's appearance settings, set **Accent colour** to **Artwork** (or run `ampify config theme.accent artwork`). This is an Ampify preference and isn't applied by the ZIP. It lets controls that use the accent, such as the progress and volume sliders, follow the current cover. The main Play/Pause button stays white.
+
+The GIFs illustrate the recorded motion on sample artwork. The real theme moves the album cover behind the glass panels.
 
 The prototype settings include motion strength, beat pulses, smoothing for sustained sounds, live or catalog timing, timing trim, smooth or balanced rendering, and a group of optional effects. The extra effects are off by default.
 

@@ -2,6 +2,14 @@
 
 Hazy Glass is a glass and album-artwork theme for Apple Music on Windows. This repository contains the full Ampify theme, including the stylesheet, palette, settings manifest, and optional Beat Sync script.
 
+## Beat Sync showcase
+
+These silent previews replay motion measured during live playback with the custom Ampify 1.8.6 renderer. The illustration replaces the album cover and the line shows the measured pulse strength. No account information or song audio is included.
+
+| Japan — Fontaines D.C. (0:10–0:16) | Demolition — Fontaines D.C. (0:14–0:20) |
+| --- | --- |
+| ![Measured Beat Sync motion during Japan](showcase/japan.gif) | ![Measured Beat Sync motion during Demolition](showcase/demolition.gif) |
+
 ## Download and try it
 
 Download the ZIP from [Releases](https://github.com/YikNYak/hazy-glass-ampify/releases) and install it as a local theme in Ampify, or copy the contents of [the theme folder](hazy-glass-native/) into an Ampify theme folder named `hazy-glass-native`. Select **Hazy Glass (Beat Sync)** in Ampify.

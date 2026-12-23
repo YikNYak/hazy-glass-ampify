@@ -2,7 +2,7 @@
 
 ## Native port on Ampify 1.8.8
 
-Hazy Glass 1.7.1 uses Ampify's stock artwork, beat, and audio-analysis APIs. The theme package can be installed directly on Ampify 1.8.8. The stock renderer handles playback of artwork poses and the cover-only blur.
+Hazy Glass 1.7.2 uses Ampify's stock artwork, beat, and audio-analysis APIs. The theme package can be installed directly on Ampify 1.8.8. The stock renderer handles playback of artwork poses and the cover-only blur. The artwork layers preserve the complete cover in a centered square sized to the window diagonal. The window clips the transformed layer at draw time, leaving artwork beyond the visible edges for Beat Sync to reveal as it moves.
 
 - The original catalog motion function generates the pulse, lateral sway, vertical lift, and tilt. The script reads separate native song and sound beat timings, uses the track position to schedule the original poses, and falls back to the live reading when the catalog grid is missing or persistently disagrees. It accounts for playback rate and refreshes the timeline on native playback state changes.
 - Exact beat poses are included between regular keyframes. On the development machine, a short pose-handoff correction improved alignment with the original renderer. The adjustment is bounded and changes gradually when consistent live hits support a correction.

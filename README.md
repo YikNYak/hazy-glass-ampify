@@ -2,7 +2,7 @@
 
 A glass theme heavily inspired by Astromations' Hazy, with a floating playback bar inspired by Shirowww's Cinema.
 
-**Hazy Glass 1.7.1 runs on stock Ampify 1.8.8.** The theme package includes its Beat Sync script. Install the [latest release ZIP](https://github.com/YikNYak/hazy-glass-ampify/releases/latest) as a local theme, or copy the files in [hazy-glass-native](hazy-glass-native/) into an Ampify theme folder with that name. Select **Hazy Glass** in Ampify. The native version uses the official Ampify renderer.
+**Hazy Glass 1.7.2 runs on stock Ampify 1.8.8.** The theme package includes its Beat Sync script. Install the [latest release ZIP](https://github.com/YikNYak/hazy-glass-ampify/releases/latest) as a local theme, or copy the files in [hazy-glass-native](hazy-glass-native/) into an Ampify theme folder with that name. Select **Hazy Glass** in Ampify. The native version uses the official Ampify renderer.
 
 ## Beat Sync
 

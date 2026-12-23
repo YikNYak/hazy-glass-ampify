@@ -138,11 +138,24 @@ Border#AMPIFY_TopbarVeil {
     background: transparent;
 }
 
-SplitView#RootSplitView > Grid::before {
-    content: artwork cover;
-    content: beat-artwork;
+SplitView#RootSplitView > Grid::before,
+SplitView#RootSplitView > Grid::after {
     opacity: calc(var(--setting-background-opacity, 73) / 100);
-    filter: blur(var(--setting-background-blur, 0));
+    filter: blur(var(--setting-background-blur, 0)) brightness(0.8943) contrast(0.9784);
+    transform: scale(1.15);
+}
+
+@setting moving-artwork {
+    SplitView#RootSplitView > Grid::before {
+        content: artwork cover;
+    }
+}
+
+@setting moving-artwork = false {
+    SplitView#RootSplitView > Grid::after {
+        content: artwork cover;
+        z-index: -1;
+    }
 }
 
 SplitView#RootSplitView > Grid > Grid#ContentRoot,

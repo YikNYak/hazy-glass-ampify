@@ -1,6 +1,19 @@
 # Beat Sync internals and upstream integration
 
-Hazy Glass 1.6.2 targets Ampify 1.8.7 on Windows. The theme contains the stylesheet, palette, manifest, and Beat Sync script. The renderer changes are provided as source in [the Ampify patch](ampify-1.8.7-beat-sync.patch). See [the setup instructions](README.md#build-the-windows-prototype).
+## Native port on Ampify 1.8.8
+
+Hazy Glass 1.7.1 uses Ampify's stock artwork, beat, and audio-analysis APIs. The theme package can be installed directly on Ampify 1.8.8. The stock renderer handles playback of artwork poses and the cover-only blur.
+
+- The original catalog motion function generates the pulse, lateral sway, vertical lift, and tilt. The script reads separate native song and sound beat timings, uses the track position to schedule the original poses, and falls back to the live reading when the catalog grid is missing or persistently disagrees. It accounts for playback rate and refreshes the timeline on native playback state changes.
+- Exact beat poses are included between regular keyframes. On the development machine, a short pose-handoff correction improved alignment with the original renderer. The adjustment is bounded and changes gradually when consistent live hits support a correction.
+- With motion off, the cover switches to a static artwork layer. Cover blur and panel blur remain independent. The native artwork API exposes a single transform, so the optional shear, parallax, shimmer, and ripple differ from the prototype. Motion settings read by the script may require reloading the theme if the stock host has not refreshed its settings snapshot.
+- The stock renderer was verified against the official 1.8.8 release. The original pose function matched the port at every sampled catalog position in the regression test. Comparing native pose orders against the old capture on the original album version of **Take Me Out** identified a timing lead. In replay, the revised scheduling brought the best-fit offset down to about 5 ms in playback-position space for that passage. This was a pose comparison. It did not measure end-to-end audio-to-screen latency.
+
+Run `node --test tests/beat-sync.test.cjs` in a Git checkout containing the release tags. The parity check loads the 1.6.2 reference directly from its tag. The tests also cover exact beat anchors, pause, seek, live-only mode, silence, and bounded timing adjustment.
+
+## Legacy renderer for Ampify 1.8.7
+
+Hazy Glass 1.6.2 targets Ampify 1.8.7 on Windows. The theme contains the stylesheet, palette, manifest, and Beat Sync script. The renderer changes are provided as source in [the Ampify patch](ampify-1.8.7-beat-sync.patch). See [the legacy setup instructions](https://github.com/YikNYak/hazy-glass-ampify/tree/v1.6.2#build-the-windows-prototype).
 
 ## Timing and motion
 
@@ -42,7 +55,7 @@ The stylesheet first declares a regular artwork layer and then requests the prot
 
 ### Build and rollback details
 
-Apply the patch to the exact Ampify commit in the [build guide](README.md#build-the-windows-prototype). The patch is a source diff, and the release ZIP contains the theme only. Keep a backup of the stock DLL and close Apple Music and its library agent before swapping the renderer. After starting Ampify, the log should report `Decor: Grid::before = beat-artwork`. If the log says it is ignored, the stock renderer is still in use. Restore the backed-up DLL to return to stock behavior. An Ampify update can replace the patched DLL. Port the source changes to the new version before building against it.
+Apply the patch to the exact Ampify commit in the [legacy build guide](https://github.com/YikNYak/hazy-glass-ampify/tree/v1.6.2#build-the-windows-prototype). The patch is a source diff, and the release ZIP contains the theme only. Keep a backup of the stock DLL and close Apple Music and its library agent before swapping the renderer. After starting Ampify, the log should report `Decor: Grid::before = beat-artwork`. If the log says it is ignored, the stock renderer is still in use. Restore the backed-up DLL to return to stock behavior. An Ampify update can replace the patched DLL. Port the source changes to the new version before building against it.
 
 For upstream integration, the first piece to review is the contract between the live clock, catalog pose, and artwork layer. A supported native implementation can expose equivalent timing and motion capabilities without adopting the prototype's shared-memory format, local timing probe, or script polling implementation.
 

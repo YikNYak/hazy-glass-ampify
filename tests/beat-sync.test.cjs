@@ -1,191 +1,132 @@
+const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
 const vm = require("node:vm");
-const test = require("node:test");
-const path = require("node:path");
-const theme = name => path.join(__dirname, "..", "hazy-glass-native", name);
+const { execFileSync } = require("node:child_process");
 
-test("catalog grid caps added delay at 20 ms and follows playback, seeks, and pauses", async () => {
-    const pulses = [];
-    let tick;
-    let stop;
-    const playback = { playing: true, positionMs: 1105, track: { catalogId: "123" } };
-    vm.runInNewContext(fs.readFileSync(theme("main.js"), "utf8"), {
-        setInterval() { return 2; }, clearInterval() {},
-        setTimeout(callback) { tick = callback; return 1; },
-        clearTimeout() {},
+const script = readFileSync(join(__dirname, "..", "hazy-glass-native", "main.js"), "utf8");
+function fixture(initialSettings = {}) {
+    let clock = 10000, tick, observe, stop;
+    const settings = { ...initialSettings }, orders = [], sources = [];
+    const player = { playing: true, positionMs: 2000, track: { catalogId: "1" } };
+    const song = { source: "song", bpm: 120, phase: 0, confidence: 1, beat: 1 };
+    const sound = { source: "sound", bpm: 120, phase: 0, confidence: 0.5 };
+    let rests = 0;
+    const handlers = new Map();
+    vm.runInNewContext(script, {
+        Date: { now: () => clock },
+        setInterval(fn) { tick = fn; return 1; },
+        clearInterval() { tick = undefined; },
         Ampify: {
-            ready: { then: callback => callback() },
-            config: { get: key => key === "timing-trim" ? 80 : undefined },
+            ready: { then: fn => fn() },
             log() {},
+            onStop(fn) { stop = fn; },
+            config: { get: (key, fallback) => settings[key] ?? fallback },
+            audio: { onFrame(fn) { observe = fn; return () => { observe = undefined; }; } },
+            player: { state: () => player,
+                on(name, fn) { handlers.set(name, fn); },
+                off(name, fn) { assert.equal(handlers.get(name), fn); handlers.delete(name); } },
             music: {
-                async analysis() { return { 123: { beats: { beatsInMilliseconds: [500, 1000, 1500] } } }; },
-                coverBeatLevel(...pose) { pulses.push(pose); }
+                async analysis() {
+                    return { 1: { beats: { beatsInMilliseconds: Array.from({ length: 40 }, (_, i) => i * 500),
+                                           barsInMilliseconds: [0, 2000, 4000, 6000, 8000] } } };
+                },
+                beat({ source }) {
+                    sources.push(source);
+                    return { ...(source === "song" ? song : sound), positionMs: player.positionMs,
+                             playing: player.playing, beats: [{ at: 0, bar: true }] };
+                }
             },
-            player: { state: () => playback },
-            onStop(callback) { stop = callback; }
+            artwork: { play(poses) { orders.push(poses); return true; }, rest() { rests++; } }
         }
     });
-    tick();
+    return { player, settings, orders, sources, song, sound, rests: () => rests, stop: () => stop(),
+             tick: () => tick(), event: name => handlers.get(name)(), step(ms) { clock += ms; },
+             frame(rms = 0.1) { observe({ rms, peak: rms, bands: Array(16).fill(0.75) }); } };
+}
+
+test("original catalog gesture is sent as native artwork poses and responds to pause, seek and toggle", async () => {
+    const f = fixture();
+    f.frame();
+    f.tick();
     await new Promise(setImmediate);
-    tick();
-    const beforeTrimmedPeak = pulses.at(-1)[0];
-    playback.positionMs += 20;
-    tick();
-    const beatPeak = pulses.at(-1)[0];
-    assert.ok(beatPeak > 0.3);
-    assert.ok(beatPeak > beforeTrimmedPeak);
-    assert.notEqual(pulses.at(-1)[1], 0);
-    playback.positionMs = 1185;
-    tick();
-    assert.ok(pulses.at(-1)[0] > 0 && pulses.at(-1)[0] < beatPeak);
-    assert.ok(pulses.at(-1).slice(1, 4).every(axis => Math.abs(axis) <= 1));
-    playback.positionMs = 805;
-    tick();
-    const afterSeek = pulses.at(-1);
-    assert.notEqual(afterSeek[2], 0);
-    playback.positionMs = 1625;
-    tick();
-    assert.equal(pulses.at(-1)[0], beatPeak);
-    assert.notEqual(pulses.at(-1)[1], afterSeek[1]);
-    playback.playing = false;
-    tick();
-    assert.deepEqual(pulses.at(-1), [0]);
-    const writes = pulses.length;
-    tick();
-    assert.equal(pulses.length, writes);
-    stop();
-    assert.deepEqual(pulses.at(-1), [0]);
+    f.frame();
+    f.tick();
+    const poses = f.orders.at(-1);
+    assert.ok(poses.some(p => p.scale > 1.01));
+    assert.ok(poses.some(p => Math.abs(p.x) > 1 && Math.abs(p.rotate) > 0.05));
+    assert.ok(poses.length < 128 && poses.every((p, i) => !i || p.at > poses[i - 1].at));
+    f.player.positionMs = 6000;
+    f.step(400);
+    f.frame();
+    f.tick();
+    assert.notEqual(f.orders.at(-1)[0].x, poses[0].x);
+    f.player.playing = false;
+    f.event("statechange");
+    assert.ok(f.rests() >= 2);
+    const count = f.orders.length;
+    f.tick();
+    assert.equal(f.orders.length, count);
+    f.player.playing = true;
+    f.settings["moving-artwork"] = false;
+    f.tick();
+    assert.equal(f.orders.length, count);
+    f.stop();
 });
 
-test("theme settings configure the renderer and live-only skips catalog requests", () => {
-    let stop;
-    let analysisRequests = 0;
-    const configurations = [];
-    const poses = [];
-    const playback = { playing: true, positionMs: 1200, track: { catalogId: "321" } };
-    const settings = {
-        "motion-strength": 65, "vocal-smoothing": 100, "timing-trim": -24,
-        "sync-source": "Live audio", "motion-quality": "Balanced", "beat-pulses": false
+test("live-only uses the sound clock, and silence neutralizes every pose", () => {
+    const f = fixture({ "sync-source": "Live audio" });
+    f.frame();
+    f.tick();
+    assert.ok(f.sources.length > 0 && f.sources.every(source => source === "sound"));
+    assert.ok(f.orders.at(-1)[0].scale > 1.02);
+    f.step(500);
+    f.frame(0);
+    f.tick();
+    assert.ok(f.orders.at(-1).slice(1).every(p => p.scale === 1 && p.x === 0 && p.y === 0 && p.rotate === 0));
+});
+
+test("publish exact beat accents between compositor samples", async () => {
+    const f = fixture();
+    f.frame();
+    await new Promise(setImmediate);
+    f.tick();
+    const poses = f.orders.at(-1);
+    // At 2000 ms, the compensated catalog marker at 2000 arrives 125 ms into the pose window.
+    assert.ok(poses.some(p => p.at === 125));
+    assert.equal(poses[0].at, 12);
+    assert.equal(poses.at(-1).at, 500);
+    f.stop();
+});
+test("pan, tilt, lift and pulse match the original catalog curves at the same audio position", () => {
+    const original = execFileSync("git", ["show", "v1.6.2:hazy-glass-native/main.js"], { cwd: join(__dirname, ".."), encoding: "utf8" });
+    const load = source => {
+        const context = vm.createContext({ Ampify: { ready: { then() {} } } });
+        vm.runInContext(source, context);
+        return vm.runInContext(`(position) => {
+            beats = [0, 350, 695, 1050, 1650, 2240, 2840, 3440, 4040, 4640, 5240];
+            bars = [0, 1650, 4040];
+            return JSON.stringify(coverMotionAt(position));
+        }`, context);
     };
-    const manifest = JSON.parse(fs.readFileSync(theme("manifest.json"), "utf8"));
-    const defaults = Object.fromEntries(manifest.settings.map(spec => [spec.key, spec.default]));
-    vm.runInNewContext(fs.readFileSync(theme("main.js"), "utf8"), {
-        setInterval() { return 2; }, clearInterval() {},
-        setTimeout() { assert.fail("Live-only mode needs no catalog timer"); },
-        clearTimeout() {},
-        Ampify: {
-            ready: { then: callback => callback() },
-            config: { get: key => settings[key] ?? defaults[key] },
-            log() {},
-            music: {
-                async analysis() { ++analysisRequests; return {}; },
-                coverBeatLevel(...pose) { poses.push(pose); },
-                coverMotionSettings(...values) { configurations.push(values); }
-            },
-            player: { state: () => playback },
-            onStop(callback) { stop = callback; }
-        }
-    });
-    assert.deepEqual(configurations[0], [0.65, 1, -24, 1, false, true, true]);
-    assert.equal(analysisRequests, 0);
-    assert.deepEqual(poses.at(-1), [null]);
-    stop();
-    assert.deepEqual(configurations.at(-1), [null]);
+    const match = load(original), port = load(script);
+    for (let position = 0; position < 5850; position += 7) assert.equal(port(position), match(position));
 });
-
-test("faster sections move farther in the same time and beat boundaries keep the drift continuous", () => {
-    const context = { Ampify: { ready: { then() {} } } };
-    vm.createContext(context);
-    vm.runInContext(fs.readFileSync(theme("main.js"), "utf8"), context);
-    const pose = vm.runInContext(`interval => {
-        beats = [0, interval, interval * 2, interval * 3];
-        return [coverMotionAt(interval - 0.001), ...Array.from({length: 21},
-            (_, frame) => coverMotionAt(interval + frame * 12))];
-    }`, context);
-    const [before, ...fast] = pose(350);
-    const [, ...slow] = pose(800);
-    const movement = (a, b) => Math.hypot(a[1] - b[1], a[2] - b[2], a[3] - b[3]);
-    const distance = frames => frames.slice(1).reduce((sum, frame, i) => sum + movement(frames[i], frame), 0);
-    assert.ok(movement(before, fast[0]) < 0.001);
-    assert.ok(distance(fast) > distance(slow));
-});
-
-test("the master toggle enables all seven extra effects together", () => {
-    const configurations = [];
-    vm.runInNewContext(fs.readFileSync(theme("main.js"), "utf8"), {
-        setInterval() { return 2; }, clearTimeout() {},
-        Ampify: {
-            ready: { then: callback => callback() },
-            config: { get: key => ({ "extra-artwork-effects": true, "sync-source": "Live audio" })[key] },
-            music: {
-                coverBeatLevel() {},
-                coverMotionSettings(...values) { configurations.push(values); }
-            },
-            onStop() {}
-        }
-    });
-    assert.deepEqual(configurations[0], [1, .85, 0, 1, true, true, false, 127]);
-});
-
-test("the pulse follows beat timestamps across a tempo change and releases control in a gap", () => {
+test("catalog offset only adapts to consistent live hits and changes gradually", () => {
     const context = vm.createContext({ Ampify: { ready: { then() {} } } });
-    vm.runInContext(fs.readFileSync(theme("main.js"), "utf8"), context);
-    const sample = vm.runInContext(`position => {
-        beats = [0, 350, 700, 1050, 1650, 2250, 5000];
-        bars = [0, 1050, 2250];
-        return coverMotionAt(position);
-    }`, context);
-    for (const hit of [350, 700, 1050, 1650]) {
-        assert.ok(sample(hit)[0] > sample(hit - 25)[0]);
-        assert.ok(sample(hit)[0] > sample(hit + 60)[0]);
-    }
-    assert.equal(sample(3000), null);
-    assert.ok(sample(700)[4] > sample(1650)[4]);
-    assert.deepEqual(sample(713), sample(713));
-});
-
-test("motion settings update live without duplicate catalog timers", () => {
-    const values = { "sync-source": "Automatic", "instrument-motion": false };
-    const configured = [];
-    const poses = [];
-    const timers = new Map();
-    let changeSettings, stop, id = 0;
-    vm.runInNewContext(fs.readFileSync(theme("main.js"), "utf8"), {
-        setTimeout(callback) { timers.set(++id, callback); return id; },
-        clearTimeout(key) { timers.delete(key); },
-        setInterval(callback) { changeSettings = callback; return 10; },
-        clearInterval(key) { assert.equal(key, 10); },
-        Ampify: {
-            ready: { then: callback => callback() },
-            config: { get: key => values[key] },
-            music: {
-                coverMotionSettings(...args) { configured.push(args); },
-                coverBeatLevel(...args) { poses.push(args); }
-            },
-            onStop(callback) { stop = callback; }
+    vm.runInContext(script, context);
+    const check = vm.runInContext(`() => {
+        beats = Array.from({ length: 32 }, (_, i) => i * 500);
+        const song = { source: "song", confidence: 1 };
+        for (let i = 1; i <= 8; i++) {
+            refineCatalogDelay({ confidence: .55, last: -18 }, song, i * 500 + 285, 1);
         }
-    });
-    assert.equal(timers.size, 1);
-    changeSettings();
-    assert.equal(configured.length, 1);
-    Object.assign(values, { "motion-strength": 70, "beat-pulses": false, "vocal-smoothing": 75,
-                            "timing-trim": -10, "motion-quality": "Balanced", "extra-artwork-effects": true });
-    changeSettings();
-    assert.deepEqual(configured.at(-1), [.7, .75, -10, 0, false, true, true, 127]);
-    assert.equal(timers.size, 1);
-    values["sync-source"] = "Live audio";
-    changeSettings();
-    assert.equal(timers.size, 0);
-    assert.deepEqual(poses.at(-1), [null]);
-    values["moving-artwork"] = false;
-    changeSettings();
-    assert.equal(configured.at(-1)[0], 0);
-    values["moving-artwork"] = true;
-    values["sync-source"] = "Catalog when available";
-    changeSettings();
-    assert.equal(configured.at(-1)[3], 2);
-    assert.equal(timers.size, 1);
-    stop();
-    assert.equal(timers.size, 0);
+        const afterOffbeats = catalogDelayMs;
+        for (let i = 1; i <= 5; i++) {
+            refineCatalogDelay({ confidence: .55, last: -18 }, song, i * 500 + 157, 1);
+        }
+        return [afterOffbeats, catalogDelayMs];
+    }`, context);
+    assert.deepEqual(Array.from(check()), [125, 128]);
 });

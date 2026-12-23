@@ -1,12 +1,12 @@
 {
   "id": "hazy-glass-native",
   "name": "Hazy Glass",
-  "version": "1.6.2",
+  "version": "1.7.1",
   "kind": "theme",
   "author": "YikNYak",
   "description": "A glass theme heavily inspired by Astromations' Hazy, with a floating playback bar inspired by Shirowww's Cinema.",
   "kitApi": "1.0",
-  "minAmpify": "1.8.7",
+  "minAmpify": "1.8.8",
   "colors": "colors.ini",
   "defaultScheme": "Green",
   "playbar": "centred",
@@ -59,7 +59,7 @@
       "type": "toggle",
       "default": false,
       "group": "Background effects",
-      "description": "Enable recoil, drift, parallax, edge shimmer, section dynamics, ripple, and strum shear together."
+      "description": "Add recoil, drift, bass swell and strum-like tilt. The native API moves one artwork layer."
     },
     {
       "key": "sync-source",
@@ -86,7 +86,7 @@
     },
     {
       "key": "motion-quality",
-      "label": "Animation frame rate",
+      "label": "Motion detail",
       "type": "choice",
       "options": [
         "Smooth",
@@ -94,7 +94,7 @@
       ],
       "default": "Smooth",
       "group": "Performance",
-      "description": "Smooth targets 65 updates per second, paced by the display. Balanced targets 30."
+      "description": "Smooth uses denser poses. Windows plays both modes at the display rate."
     },
     {
       "key": "runtime-logging",
@@ -164,6 +164,7 @@
   ],
   "main": "main.js",
   "permissions": [
-    "player.read"
+    "player.read",
+    "audio.analyze"
   ]
 }
